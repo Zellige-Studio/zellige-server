@@ -1,0 +1,150 @@
+# Zellige Server — Project Context
+
+**Entry point for every development session.** Read this first, then the documents it links to.
+**Last updated:** 2026-11-26 · **Baseline:** `main` at `bc0bf86` ("M2.2: implement authentication and guest identity")
+
+---
+
+## 1. What Zellige is
+
+Zellige is a two-player Moroccan card game (**Ronda**, 40-card Spanish deck) built in Unity for Android.
+
+- **Offline "Me vs Computer"** mode already exists in the Unity project and must keep working independently of anything online.
+- **Zellige Online** adds server-authoritative online multiplayer: guest identity issued by the server, automatic matchmaking, a Ready system, private rooms with invitation codes (later), and a 60 s reconnection grace (later).
+- This repository (`Zellige-server`) is the **authoritative multiplayer server**. The Unity client lives in a separate repository (`Ronda_gamedev_project`), which server work must not modify (rule 5).
+
+## 2. Server architecture and technology stack
+
+| Area | Choice |
+|---|---|
+| Runtime | Node.js 24.22.3 (npm 11.19.1), ES modules (`"type": "module"`) |
+| Language | TypeScript 5.9.3 — `strict: true`, **`strictNullChecks: false`**, `module`/`moduleResolution: NodeNext` |
+| Realtime framework | Colyseus 0.18 — `colyseus` 0.18.12, `@colyseus/core` 0.18.30, `@colyseus/ws-transport` 0.18.5, `@colyseus/schema` 5.0.51, `@colyseus/tools` 0.18.12 |
+| HTTP | Express 5.3.0 (one shared copy) |
+| Tokens | `jsonwebtoken` 9.0.3 (exact pin; imported only by `src/identity/jwt.ts`) |
+| Tests | mocha 11 + tsx; `@colyseus/testing` 0.18.6 and `@colyseus/sdk` 0.18.10 for integration tests |
+| Process model | **One Node process only** (TR1). All identity, replay-protection, guest-registry, matchmaking and room state is in-process memory. No Redis, database, clustering or horizontal scaling. |
+
+Design: [`docs/architecture/M2-A_Multiplayer_Architecture.md`](docs/architecture/M2-A_Multiplayer_Architecture.md) (frozen revision 7).
+
+## 3. Milestones and status
+
+| Milestone | Content | Status |
+|---|---|---|
+| **M1** | Pure game engine ported from the C# Unity rules (`src/game/`), golden-master and .NET RNG reference tests | Done |
+| **M2-A** | Multiplayer architecture and protocol specification | **Frozen, revision 7** |
+| **M2.1** | Pure protocol layer (`src/protocol/` codes, DTOs, hand-written validators, `PROTOCOL_VERSION`), projection (`src/projection/`), `CommandLog` (`src/commands/`), `CryptoRandomSource` (`src/rng/`) | Done — commit `699d56e` |
+| **M2.2** | Guest identity and authentication (`src/identity/`, `src/protocol/authErrors.ts`): guest/refresh/session HTTP router, HS256 guest and join tokens, single-use join-token replay store, matchmaking `onAuth` body, display-name sanitiser, rate limiters, strict secret loading | Done — commit `bc0bf86`; contract **frozen revision 5**; independent reviews passed |
+| **M2.3** | Colyseus integration: `RondaRoom`, `GuestRegistry`, D15 matchmaking, Ready/TR13, synchronous start, timers, public error sanitisation, single-process config, template removal, Unity Client Contract | **All 13 decisions resolved (Decision Record rev 7). Implementation plan is a DRAFT awaiting owner approval. Implementation NOT authorised.** |
+| M2.4 – M2.9 | Gameplay commands; reconnection; private rooms; (AFK, if approved); operability; deployment | Not started |
+| U-1 – U-4 | Unity client milestones (separate approval) | Not started |
+
+Test baseline at `bc0bf86`: **710 passing** (`npm test`); `tsc --noEmit` and `npm run build` clean.
+
+## 4. Approved decisions and important deferrals
+
+**Approved (selection — see the linked records for the full text):**
+- M2-A: D1 (Ready system), D1-a (roster change resets Ready), D15 (oldest-first matchmaking), D15-a (`creationSeq` ordering), TR13 (`rosterVersion` on `set_ready`).
+- M2.2 contract rev 5: join tokens (DC-TR4) with single-use replay protection (DC-IR13); error codes option B (7101–7113); `onAuth` returns exactly `{guestId, displayName}`; no deny list (DC-DENY); required `isDraining`/`isGuestActive` ports (AMB-6).
+- M2.3 Decision Record rev 7: no start countdown; no pre-start reconnect hold; public waiting TTL 120 s; Ready timeout 60 s; one complete M2.3 milestone with two internal work stages; temporary abort-on-departure after match start; public error sanitisation (exact mapping); `standardHttpStatus` stays `false`; minimal `DrainState`; public rooms only, with only `joinOrCreate` and `reconnect` exposed; starter-template removal; `instances: 1` with a boot guard; `trustProxy = false`.
+
+**Deferred:**
+| Item | To |
+|---|---|
+| Private-room TTL, invitation-code format, `create`/`joinById` | M2.6 |
+| Reconnection holds, grace, forfeits, D2 (consented leave mid-match) | M2.5 |
+| Drain orchestration (D7), structured logging, D8 (privacy of guest ids / IPs), `/healthz`, `/readyz` | M2.8 |
+| D9 (proxy facts, trusted ranges, OCI/Cloudflare/Nginx topology), CORS hardening, single-replica Compose | M2.9 |
+| R5-4 final `standardHttpStatus` setting | After C# SDK source verification and D9 |
+| Colyseus C# SDK version | Verified at source in U-2 — **never assumed** |
+
+## 5. Environments — keep strictly separate
+
+### Windows DEV (this machine)
+- Repository: `C:\Users\gi-il\ZelligeRondaGame\Zellige-server`; Unity repository: `C:\Users\gi-il\ZelligeRondaGame\Ronda_gamedev_project`.
+- Shells: PowerShell (use `npm.cmd` / `npx.cmd`) or Git Bash.
+- Git: `core.autocrlf=true`; files are CRLF in the working tree.
+- Secrets for local runs come **only from files** named by environment variables (M2.2 contract §9); raw secret values in environment variables are refused. Local secret files must be outside the repository or gitignored. **Never commit a secret.**
+
+### OCI PROD (not configured from this repository)
+- Intended future endpoints: `https://ronda.tahableu.me` and `wss://ronda.tahableu.me`. **Not configured.** DNS, TLS, reverse proxy, Cloudflare and OCI deployment are separately authorised **M2.9** work.
+- Planned shape (M2-A §12): one container, Docker Compose, single replica, behind the existing reverse proxy, which must route `/api/v1/*`, `/matchmake/*` and WebSocket upgrade traffic.
+- **Colyseus Cloud is not the deployment target.**
+- Never put production credentials, keys, tokens or real production environment values in this repository or its documents. The public hostname above is the only production detail recorded.
+
+## 6. Commands (Windows DEV)
+
+```powershell
+npm.cmd test                                # full mocha suite (test/**/*.test.ts)
+npx.cmd tsc --noEmit -p tsconfig.json       # type check (src + test)
+npm.cmd run build                           # compile src/ to build/ (gitignored)
+git diff --check                            # whitespace check before handing over for review
+```
+`npm start` runs `tsx watch src/index.ts`. Until M2.3 is implemented it still starts the Colyseus starter template.
+
+## 7. Important paths
+
+| Path | Content |
+|---|---|
+| `src/game/` | M1 engine — **frozen baseline**; golden master must stay unchanged |
+| `src/protocol/`, `src/projection/`, `src/commands/`, `src/rng/` | M2.1 — **frozen baseline** (`authErrors.ts` belongs to M2.2) |
+| `src/identity/` | M2.2 identity and authentication |
+| `src/app.config.ts`, `src/index.ts`, `src/rooms/` | Server wiring and rooms — still the Colyseus starter template until M2.3 |
+| `test/` | mocha suites mirroring `src/` (`test/identity/` for M2.2) |
+| `ecosystem.config.cjs` | PM2 config (currently one process per CPU — correction approved for M2.3, decision 12) |
+| `loadtest/` | Starter load-test example — **known-stale**, deferred (decision 11-c) |
+| `docs/architecture/` | `M2-A_Multiplayer_Architecture.md` (frozen r7) |
+| `docs/decisions/` | `M2.2_Decision_Contract.md` (frozen r5), `M2.3_Decision_Record.md` (r7, complete) |
+| `docs/planning/` | `M2.3_Implementation_Plan.md` (**DRAFT — not owner-approved**) |
+| `docs/reports/` | `M2.2_Fresh_Readiness_Assessment.md` |
+| `docs/contracts/` | Unity Client Contract — **future M2.3 deliverable (not yet written)** |
+
+**Document integrity (SHA-256 of the files as copied on Windows, CRLF bytes):**
+
+| File | SHA-256 |
+|---|---|
+| `docs/architecture/M2-A_Multiplayer_Architecture.md` | `0372cc5fbd1f83804bc71874a8869b20e85c50f792734e63add8a3510975e123` |
+| `docs/decisions/M2.2_Decision_Contract.md` | `8ab3655564e3025d3bf33e9c0d437a5fc506149521881796af03359febe9a5a8` |
+| `docs/decisions/M2.3_Decision_Record.md` | `cbf18439417a97deb0e87d4c60c58a09b8eabc42b0a0119d968e49b417ed4696` |
+
+The frozen documents refer to themselves and each other by their original scratchpad names (for example `M2-A_multiplayer_architecture.md`) and mention the session scratchpad where they were first written. Those references are historical; the files above are the copies of record.
+
+## 8. Rules for every Claude Code session
+
+1. Never commit or push unless explicitly authorised by the repository owner.
+2. Never deploy to OCI without separate explicit authorisation.
+3. Never modify frozen contracts without a separately approved, versioned amendment.
+4. Never overwrite or discard existing user changes.
+5. Do not modify the Unity repository while working on the server unless separately authorised.
+6. Do not assume that M2.3 implementation has been authorised.
+7. Keep Windows DEV and OCI PROD instructions clearly separated.
+8. Never include secrets, tokens, credentials, private keys or real production environment values in documentation.
+
+Working practice the owner has established:
+- Do not stage changes unless explicitly authorised; the owner performs every commit and push.
+- No new or changed dependencies without explicit approval (exact pins only).
+- Do not invent or self-approve decisions; distinguish approved, required, unresolved and recommended items. Stop and ask when a requirement conflicts with an approved document.
+- Do not claim a test passed unless it was run and observed.
+- Never log tokens, secrets, guest ids or URL query values.
+- Reviews described as read-only create and edit nothing (inline probes only) and report any generated ignored files such as `build/`.
+- When the owner asks for an independent review "in a separate agent", start a fresh agent with the owner's instructions verbatim plus self-contained context.
+
+## 9. Known limitations and technical debt (at `bc0bf86`)
+
+- M2.2 identity is **not yet wired** into Colyseus; the Colyseus starter template (`MyRoom`, `/hi`, `/api/hello`, `/monitor`, playground at `/` when `NODE_ENV` is not `production`) is still live. Removal is approved for M2.3 (decision 11).
+- `ecosystem.config.cjs` starts one process per CPU, which would break the in-process design; correction approved for M2.3 (decision 12).
+- `loadtest/example.ts` and the `loadtest` script target `my_room` without authentication — known-stale.
+- `.env.development` and `.env.production` are tracked despite `.env.*` in `.gitignore` (they contain only a `SAMPLE` key). Never put secrets in them.
+- Colyseus reflects any CORS origin with credentials allowed on every response (M2.9 hardening item).
+- No room message-rate flood guard (`maxMessagesPerSecond`, TR10, not approved; M2.8).
+- Colyseus prints stacks for non-`ServerError` errors through `console` (logging is M2.8).
+- Display-name reserved-word matching does not fold confusable characters (for example `ſupport`); contract-level item noted in the M2.2 review.
+- The Colyseus C# SDK is unverified (error-code extraction, Schema 5 compatibility).
+- **Documents not available as files:** the M2.2 implementation report and the M2.3 readiness assessment were delivered in Claude Code session messages, not saved as files; they are not in `docs/reports/`.
+- **Line endings:** the frozen documents are CRLF; without a `.gitattributes` rule, a checkout on Linux/macOS produces LF and the recorded SHA-256 values will not match there.
+
+## 10. Next planned action
+
+1. The owner reviews and commits this documentation change.
+2. The owner answers clarifications **Q-1 to Q-10** in `docs/planning/M2.3_Implementation_Plan.md` §7 and approves (or revises) the plan.
+3. Only after explicit authorisation: M2.3 implementation, following the approved plan and its verification gates.

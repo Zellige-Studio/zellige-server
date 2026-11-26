@@ -51,3 +51,14 @@ sending a countdown.
 `onReconnect()` fires if it gets back in time, `onLeave()` if it does not.
 
 - https://docs.colyseus.io/room/reconnection
+
+## Documentation
+
+Project documentation lives in this repository:
+
+- [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md) - start here: project status, rules, environments and commands
+- [Architecture](docs/architecture/) - M2-A multiplayer architecture (frozen revision 7)
+- [Decision records](docs/decisions/) - M2.2 Decision Contract (frozen revision 5), M2.3 Decision Record
+- [Implementation plans](docs/planning/) - M2.3 implementation plan (draft, not owner-approved)
+- [Reports](docs/reports/) - readiness assessments and implementation reports
+- [Client contracts](docs/contracts/) - Unity Client Contract (future M2.3 deliverable)
