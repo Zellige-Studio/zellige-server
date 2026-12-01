@@ -1,7 +1,7 @@
 # Zellige Server — Project Context
 
 **Entry point for every development session.** Read this first, then the documents it links to.
-**Last updated:** 2026-11-26 · **Baseline:** `main` at `bc0bf86` ("M2.2: implement authentication and guest identity")
+**Last updated:** 2026-12-01 · **Baseline:** `main` at `52dfbb9` (documentation commit on top of the M2.2 code baseline `bc0bf86`)
 
 ---
 
@@ -35,7 +35,7 @@ Design: [`docs/architecture/M2-A_Multiplayer_Architecture.md`](docs/architecture
 | **M2-A** | Multiplayer architecture and protocol specification | **Frozen, revision 7** |
 | **M2.1** | Pure protocol layer (`src/protocol/` codes, DTOs, hand-written validators, `PROTOCOL_VERSION`), projection (`src/projection/`), `CommandLog` (`src/commands/`), `CryptoRandomSource` (`src/rng/`) | Done — commit `699d56e` |
 | **M2.2** | Guest identity and authentication (`src/identity/`, `src/protocol/authErrors.ts`): guest/refresh/session HTTP router, HS256 guest and join tokens, single-use join-token replay store, matchmaking `onAuth` body, display-name sanitiser, rate limiters, strict secret loading | Done — commit `bc0bf86`; contract **frozen revision 5**; independent reviews passed |
-| **M2.3** | Colyseus integration: `RondaRoom`, `GuestRegistry`, D15 matchmaking, Ready/TR13, synchronous start, timers, public error sanitisation, single-process config, template removal, Unity Client Contract | **All 13 decisions resolved (Decision Record rev 7). Implementation plan is a DRAFT awaiting owner approval. Implementation NOT authorised.** |
+| **M2.3** | Colyseus integration: `RondaRoom`, `GuestRegistry`, D15 matchmaking, Ready/TR13, synchronous start, timers, public error sanitisation, single-process config, template removal, Unity Client Contract | **All 13 decisions resolved (Decision Record rev 7). Owner answered plan questions Q-1–Q-7, Q-6a, Q-10, N-1 (2026-12-01). Implementation plan revision 4 is a DRAFT awaiting owner review and approval; no plan question is open. Implementation NOT authorised.** |
 | M2.4 – M2.9 | Gameplay commands; reconnection; private rooms; (AFK, if approved); operability; deployment | Not started |
 | U-1 – U-4 | Unity client milestones (separate approval) | Not started |
 
@@ -47,6 +47,7 @@ Test baseline at `bc0bf86`: **710 passing** (`npm test`); `tsc --noEmit` and `np
 - M2-A: D1 (Ready system), D1-a (roster change resets Ready), D15 (oldest-first matchmaking), D15-a (`creationSeq` ordering), TR13 (`rosterVersion` on `set_ready`).
 - M2.2 contract rev 5: join tokens (DC-TR4) with single-use replay protection (DC-IR13); error codes option B (7101–7113); `onAuth` returns exactly `{guestId, displayName}`; no deny list (DC-DENY); required `isDraining`/`isGuestActive` ports (AMB-6).
 - M2.3 Decision Record rev 7: no start countdown; no pre-start reconnect hold; public waiting TTL 120 s; Ready timeout 60 s; one complete M2.3 milestone with two internal work stages; temporary abort-on-departure after match start; public error sanitisation (exact mapping); `standardHttpStatus` stays `false`; minimal `DrainState`; public rooms only, with only `joinOrCreate` and `reconnect` exposed; starter-template removal; `instances: 1` with a boot guard; `trustProxy = false`.
+- M2.3 plan answers (owner, 2026-12-01; recorded in `docs/planning/M2.3_Implementation_Plan.md` §7.1): `resync` stays in M2.4 (Q-1); `ready_timeout` defined in a new M2.3 file, M2.1 untouched (Q-2); match start sends `match_snapshot` + initial `match_events`, no `turn_options` (Q-3); Schema lists occupied seats with an explicit `seat` field (Q-4); server-initiated close code 4000, verified by integration test (Q-5); `MAX_COMMANDS_PER_SEAT = 2000` with a deterministic fail-closed outcome (Q-6); hold-based tests become "rejoin while seated", holds in M2.5 (Q-7); C# SDK version TBD until U-2 (Q-10); `/api/v1` unknown paths answer `404 {"error":"INVALID_REQUEST"}` (N-1); `.gitattributes` `docs/** -text`. Q-6a (command limit reached before match start): remove only the offending player through the pre-start leave lifecycle; the other player keeps waiting.
 
 **Deferred:**
 | Item | To |
@@ -63,7 +64,7 @@ Test baseline at `bc0bf86`: **710 passing** (`npm test`); `tsc --noEmit` and `np
 ### Windows DEV (this machine)
 - Repository: `C:\Users\gi-il\ZelligeRondaGame\Zellige-server`; Unity repository: `C:\Users\gi-il\ZelligeRondaGame\Ronda_gamedev_project`.
 - Shells: PowerShell (use `npm.cmd` / `npx.cmd`) or Git Bash.
-- Git: `core.autocrlf=true`; files are CRLF in the working tree.
+- Git: `core.autocrlf=true` on this machine. The documents under `docs/` are stored with LF line endings (verified 2026-12-01); `.gitattributes` (`docs/** -text`, owner-approved 2026-12-01) disables line-ending conversion for `docs/`, so every checkout gets the exact committed bytes (see §9).
 - Secrets for local runs come **only from files** named by environment variables (M2.2 contract §9); raw secret values in environment variables are refused. Local secret files must be outside the repository or gitignored. **Never commit a secret.**
 
 ### OCI PROD (not configured from this repository)
@@ -99,7 +100,7 @@ git diff --check                            # whitespace check before handing ov
 | `docs/reports/` | `M2.2_Fresh_Readiness_Assessment.md` |
 | `docs/contracts/` | Unity Client Contract — **future M2.3 deliverable (not yet written)** |
 
-**Document integrity (SHA-256 of the files as copied on Windows, CRLF bytes):**
+**Document integrity (SHA-256 of the committed bytes, LF line endings):**
 
 | File | SHA-256 |
 |---|---|
@@ -141,10 +142,10 @@ Working practice the owner has established:
 - Display-name reserved-word matching does not fold confusable characters (for example `ſupport`); contract-level item noted in the M2.2 review.
 - The Colyseus C# SDK is unverified (error-code extraction, Schema 5 compatibility).
 - **Documents not available as files:** the M2.2 implementation report and the M2.3 readiness assessment were delivered in Claude Code session messages, not saved as files; they are not in `docs/reports/`.
-- **Line endings:** the frozen documents are CRLF; without a `.gitattributes` rule, a checkout on Linux/macOS produces LF and the recorded SHA-256 values will not match there.
+- **Line endings:** the frozen documents are LF-only and the recorded SHA-256 values are over those bytes. Without a `.gitattributes` rule, a **fresh clone on Windows with `core.autocrlf=true`** converts them to CRLF and the hashes no longer match (verified in a throwaway clone, 2026-12-01); Linux/macOS checkouts match. Fix approved by the owner and added on 2026-12-01: `.gitattributes` with exactly `docs/** -text` (no renormalisation; the committed bytes are unchanged). (A note written on 2026-11-26 wrongly described these files as CRLF; corrected here.)
 
 ## 10. Next planned action
 
-1. The owner reviews and commits this documentation change.
-2. The owner answers clarifications **Q-1 to Q-10** in `docs/planning/M2.3_Implementation_Plan.md` §7 and approves (or revises) the plan.
+1. The owner reviews and commits the pending documentation changes (plan revision 4, this file, `.gitattributes`).
+2. The owner reviews `docs/planning/M2.3_Implementation_Plan.md` **revision 4** (DRAFT) and approves (or revises) it.
 3. Only after explicit authorisation: M2.3 implementation, following the approved plan and its verification gates.
