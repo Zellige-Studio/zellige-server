@@ -1,0 +1,677 @@
+{
+  "contractVersion": "1.0.0",
+  "milestone": "M2.3",
+  "status": "M2.3 server contract. Items marked live:false are future milestones; items marked provisional:true may change in the named milestone.",
+  "sources": [
+    "docs/architecture/M2-A_Multiplayer_Architecture.md (frozen r7)",
+    "docs/decisions/M2.2_Decision_Contract.md (frozen r5)",
+    "docs/decisions/M2.3_Decision_Record.md (r7)",
+    "docs/planning/M2.3_Implementation_Plan.md (r4)"
+  ],
+  "protocolVersion": 1,
+  "rulesetVersion": 1,
+  "endpoints": {
+    "development": {
+      "http": "http://localhost:2567",
+      "ws": "ws://localhost:2567",
+      "note": "Default local port; overridden by the PORT environment variable.",
+      "live": true
+    },
+    "production": {
+      "http": "https://ronda.tahableu.me",
+      "ws": "wss://ronda.tahableu.me",
+      "configured": false,
+      "milestone": "M2.9",
+      "note": "Intended future host. DNS, TLS, reverse proxy and deployment are not configured and are separately authorised M2.9 work."
+    },
+    "proxyMustRoute": [
+      "/api/v1/*",
+      "/matchmake/*",
+      "WebSocket upgrade traffic"
+    ]
+  },
+  "http": {
+    "basePath": "/api/v1",
+    "contentType": "application/json",
+    "maxBodyBytes": 16384,
+    "errorBody": {
+      "error": "<NAME>"
+    },
+    "cacheControl": "no-store",
+    "routes": [
+      {
+        "method": "POST",
+        "path": "/api/v1/guest",
+        "auth": "none",
+        "requestKeys": [
+          "clientVersion",
+          "platform"
+        ],
+        "clientVersionPattern": "^[0-9A-Za-z._+-]{1,32}$",
+        "platforms": [
+          "android",
+          "editor"
+        ],
+        "responseKeys": [
+          "guestId",
+          "token",
+          "expiresAt"
+        ],
+        "errors": [
+          {
+            "status": 400,
+            "error": "INVALID_REQUEST"
+          },
+          {
+            "status": 413,
+            "error": "INVALID_REQUEST"
+          },
+          {
+            "status": 429,
+            "error": "RATE_LIMITED"
+          }
+        ],
+        "milestone": "M2.2",
+        "live": true
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/guest/refresh",
+        "auth": "Bearer guest token",
+        "requestKeys": [],
+        "responseKeys": [
+          "guestId",
+          "token",
+          "expiresAt"
+        ],
+        "errors": [
+          {
+            "status": 400,
+            "error": "INVALID_REQUEST"
+          },
+          {
+            "status": 401,
+            "error": "AUTH_REQUIRED"
+          },
+          {
+            "status": 401,
+            "error": "AUTH_INVALID"
+          },
+          {
+            "status": 401,
+            "error": "AUTH_EXPIRED"
+          },
+          {
+            "status": 429,
+            "error": "RATE_LIMITED"
+          }
+        ],
+        "milestone": "M2.2",
+        "live": true
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/session",
+        "auth": "Bearer guest token",
+        "requestKeys": [],
+        "responseKeys": [
+          "joinToken",
+          "expiresInSeconds"
+        ],
+        "errors": [
+          {
+            "status": 400,
+            "error": "INVALID_REQUEST"
+          },
+          {
+            "status": 401,
+            "error": "AUTH_REQUIRED"
+          },
+          {
+            "status": 401,
+            "error": "AUTH_INVALID"
+          },
+          {
+            "status": 401,
+            "error": "AUTH_EXPIRED"
+          },
+          {
+            "status": 429,
+            "error": "RATE_LIMITED"
+          },
+          {
+            "status": 503,
+            "error": "TEMPORARILY_UNAVAILABLE"
+          }
+        ],
+        "milestone": "M2.2",
+        "live": true
+      }
+    ],
+    "notFound": {
+      "status": 404,
+      "body": {
+        "error": "INVALID_REQUEST"
+      },
+      "milestone": "M2.3",
+      "live": true
+    }
+  },
+  "tokens": {
+    "guestTokenLifetimeSeconds": 2592000,
+    "guestRefreshGraceSeconds": 604800,
+    "joinTokenLifetimeSeconds": 600,
+    "joinTokenSingleUse": true,
+    "milestone": "M2.2",
+    "live": true
+  },
+  "rateLimits": {
+    "guestPerIp": {
+      "capacity": 5,
+      "windowMs": 3600000
+    },
+    "guestGlobal": {
+      "capacity": 50,
+      "windowMs": 1000
+    },
+    "refreshPerGuest": {
+      "capacity": 10,
+      "windowMs": 3600000
+    },
+    "refreshGlobal": {
+      "capacity": 50,
+      "windowMs": 1000
+    },
+    "sessionPerGuest": {
+      "capacity": 20,
+      "windowMs": 600000
+    },
+    "sessionGlobal": {
+      "capacity": 50,
+      "windowMs": 1000
+    },
+    "milestone": "M2.2",
+    "live": true
+  },
+  "matchmaking": {
+    "roomName": "ronda_1v1",
+    "exposedMethods": [
+      "joinOrCreate",
+      "reconnect"
+    ],
+    "methodsNotExposedInM2_3": [
+      "create",
+      "joinById",
+      "join"
+    ],
+    "authentication": "A fresh join token per matchmaking call, sent by the SDK as the HTTP Authorization Bearer value",
+    "joinOptions": {
+      "protocolVersion": {
+        "type": "integer",
+        "required": true,
+        "value": 1
+      },
+      "displayName": {
+        "type": "string",
+        "required": false,
+        "maxRawCodePoints": 32,
+        "fallback": "Player",
+        "rejectedWith": {
+          "code": 7109,
+          "name": "INVALID_OPTIONS",
+          "when": "present but not a string, or more than 32 raw code points"
+        },
+        "sanitised": "otherwise normalised; missing, empty, disallowed characters, length outside 2-16 or a reserved name become the fallback"
+      },
+      "visibility": {
+        "type": "string",
+        "required": true,
+        "values": [
+          "public"
+        ]
+      }
+    },
+    "otherOptionKeys": "ignored",
+    "seatReservationSeconds": 15,
+    "reconnect": {
+      "live": false,
+      "milestone": "M2.5",
+      "note": "Exposed but no reconnection hold exists in M2.3: every reconnect fails (522 MATCHMAKE_INVALID_ROOM_ID, 524 MATCHMAKE_EXPIRED, or 7112 INTERNAL_ERROR when no reconnection token is sent)."
+    },
+    "privateRooms": {
+      "live": false,
+      "milestone": "M2.6"
+    },
+    "milestone": "M2.3",
+    "live": true
+  },
+  "errors": {
+    "clientRule": "Branch on the numeric code read from the response body (HTTP) or the error frame (WebSocket). Never branch on the HTTP status or the message text.",
+    "matchmakingHttpBody": {
+      "code": "<number>",
+      "error": "<NAME>"
+    },
+    "application": [
+      {
+        "code": 7101,
+        "name": "AUTH_REQUIRED",
+        "httpStatus": 401
+      },
+      {
+        "code": 7102,
+        "name": "AUTH_INVALID",
+        "httpStatus": 401
+      },
+      {
+        "code": 7103,
+        "name": "AUTH_EXPIRED",
+        "httpStatus": 401
+      },
+      {
+        "code": 7104,
+        "name": "JOIN_TOKEN_CONSUMED",
+        "httpStatus": 401
+      },
+      {
+        "code": 7105,
+        "name": "UPDATE_REQUIRED",
+        "httpStatus": 426
+      },
+      {
+        "code": 7106,
+        "name": "ALREADY_IN_MATCH",
+        "httpStatus": 409,
+        "note": "In M2.3 there is no way back into an existing seat; wait until that room ends."
+      },
+      {
+        "code": 7107,
+        "name": "SERVER_DRAINING",
+        "httpStatus": 503
+      },
+      {
+        "code": 7108,
+        "name": "RATE_LIMITED",
+        "httpStatus": 429
+      },
+      {
+        "code": 7109,
+        "name": "INVALID_OPTIONS",
+        "httpStatus": 400
+      },
+      {
+        "code": 7110,
+        "name": "INVITE_INVALID",
+        "httpStatus": 404,
+        "live": false,
+        "milestone": "M2.6"
+      },
+      {
+        "code": 7111,
+        "name": "ROOM_NOT_JOINABLE",
+        "httpStatus": null,
+        "note": "WebSocket error frame only"
+      },
+      {
+        "code": 7112,
+        "name": "INTERNAL_ERROR",
+        "httpStatus": 500
+      },
+      {
+        "code": 7113,
+        "name": "TEMPORARILY_UNAVAILABLE",
+        "httpStatus": 503
+      }
+    ],
+    "colyseus": [
+      {
+        "code": 520,
+        "name": "MATCHMAKE_NO_HANDLER"
+      },
+      {
+        "code": 521,
+        "name": "MATCHMAKE_INVALID_CRITERIA"
+      },
+      {
+        "code": 522,
+        "name": "MATCHMAKE_INVALID_ROOM_ID"
+      },
+      {
+        "code": 524,
+        "name": "MATCHMAKE_EXPIRED"
+      },
+      {
+        "code": 525,
+        "name": "AUTH_FAILED"
+      },
+      {
+        "code": 526,
+        "name": "APPLICATION_ERROR"
+      }
+    ],
+    "everythingElse": {
+      "code": 7112,
+      "name": "INTERNAL_ERROR"
+    },
+    "httpStatusOfColyseusCodes": {
+      "provisional": true,
+      "decision": "R5-4",
+      "note": "standardHttpStatus stays false; the final setting is decided after C# SDK verification and D9."
+    },
+    "milestone": "M2.3",
+    "live": true
+  },
+  "room": {
+    "seatCount": 2,
+    "visiblePhases": [
+      "Waiting",
+      "InProgress"
+    ],
+    "waitingTtlSeconds": 120,
+    "readyTimeoutSeconds": 60,
+    "maxCommandsPerSeat": 2000,
+    "schema": {
+      "RondaRoomState": {
+        "phase": "string",
+        "visibility": "string",
+        "seatCount": "uint8",
+        "rosterVersion": "uint32",
+        "rulesetVersion": "uint16",
+        "seats": "array<SeatState>"
+      },
+      "SeatState": {
+        "seat": "uint8",
+        "displayName": "string",
+        "connected": "boolean",
+        "ready": "boolean"
+      },
+      "note": "seats lists occupied seats only, ordered by seat."
+    },
+    "milestone": "M2.3",
+    "live": true,
+    "commandLimit": {
+      "maxCommandsPerSeat": 2000,
+      "resultCode": "COMMAND_LIMIT",
+      "beforeStart": "The command is not executed or recorded; only the offending player is removed through the pre-start leave lifecycle (others get presence left, roster change, Ready reset); the offender is closed with 4000; the room stays open (Q-6a).",
+      "afterStart": "The command is not executed or recorded; the match is aborted for every seat with match_finished {reason: abandoned, winnerSeat: -1}; everyone is closed with 4000 (Q-6).",
+      "decisions": [
+        "Q-6",
+        "Q-6a"
+      ],
+      "milestone": "M2.3",
+      "live": true
+    },
+    "failedStart": "If the match start fails internally, every client is closed with 4000 without match_finished; the room ends."
+  },
+  "clientMessages": [
+    {
+      "type": "set_ready",
+      "keys": [
+        "seq",
+        "ready",
+        "rosterVersion"
+      ],
+      "milestone": "M2.3",
+      "live": true
+    },
+    {
+      "type": "play_card",
+      "keys": [
+        "seq",
+        "cardId"
+      ],
+      "milestone": "M2.4",
+      "live": false
+    },
+    {
+      "type": "announce",
+      "keys": [
+        "seq",
+        "rank"
+      ],
+      "milestone": "M2.4",
+      "live": false
+    },
+    {
+      "type": "resync",
+      "keys": [
+        "lastEventSeq"
+      ],
+      "milestone": "M2.4",
+      "live": false,
+      "note": "Must not be sent in M2.3: an unregistered message type closes the connection with 4002."
+    }
+  ],
+  "serverMessages": [
+    {
+      "type": "welcome",
+      "keys": [
+        "protocolVersion",
+        "rulesetVersion",
+        "roomId",
+        "yourSeat",
+        "seatCount",
+        "visibility",
+        "phase",
+        "yourLastSeq"
+      ],
+      "milestone": "M2.3",
+      "live": true,
+      "futureKeys": [
+        "inviteCode"
+      ]
+    },
+    {
+      "type": "presence",
+      "keys": [
+        "seat",
+        "status"
+      ],
+      "statusesLive": [
+        "connected",
+        "left"
+      ],
+      "milestone": "M2.3",
+      "live": true,
+      "futureKeys": [
+        "graceRemainingMs"
+      ]
+    },
+    {
+      "type": "command_result",
+      "keys": [
+        "seq",
+        "ok",
+        "code",
+        "expectedSeq",
+        "roster"
+      ],
+      "milestone": "M2.3",
+      "live": true,
+      "futureKeys": [
+        "sealed"
+      ],
+      "rosterKeys": [
+        "rosterVersion",
+        "seats"
+      ],
+      "rosterSeatKeys": [
+        "seat",
+        "displayName",
+        "connected",
+        "ready"
+      ]
+    },
+    {
+      "type": "match_snapshot",
+      "keys": [
+        "eventSeq",
+        "yourLastSeq",
+        "phase",
+        "yourSeat",
+        "dealer",
+        "currentPlayer",
+        "deckRound",
+        "dealNumber",
+        "scores",
+        "pileCounts",
+        "stockCount",
+        "table",
+        "yourHand",
+        "handCounts",
+        "announceWindowOpen",
+        "yourSealedAnnouncements",
+        "seats",
+        "legalCardIds",
+        "announceableRanks",
+        "capturePreviews"
+      ],
+      "milestone": "M2.3",
+      "live": true,
+      "futureKeys": [
+        "result"
+      ]
+    },
+    {
+      "type": "match_events",
+      "keys": [
+        "fromSeq",
+        "toSeq",
+        "events"
+      ],
+      "milestone": "M2.3",
+      "live": true
+    },
+    {
+      "type": "match_finished",
+      "keys": [
+        "reason",
+        "winnerSeat",
+        "scores",
+        "finalEventSeq"
+      ],
+      "reasonsLive": [
+        "abandoned"
+      ],
+      "milestone": "M2.3",
+      "live": true,
+      "provisional": true,
+      "provisionalNote": "In M2.3 every departure after the start and the post-start command limit abort the match (reason abandoned, winnerSeat -1). Replaced in M2.5."
+    },
+    {
+      "type": "matchmaking_timeout",
+      "keys": [],
+      "milestone": "M2.3",
+      "live": true
+    },
+    {
+      "type": "ready_timeout",
+      "keys": [],
+      "milestone": "M2.3",
+      "live": true
+    },
+    {
+      "type": "turn_options",
+      "milestone": "M2.4",
+      "live": false
+    },
+    {
+      "type": "server_notice",
+      "milestone": "M2.8",
+      "live": false
+    }
+  ],
+  "commandResultCodes": {
+    "cached": [
+      "MATCH_ALREADY_STARTED",
+      "ROSTER_CHANGED",
+      "INTERNAL_ERROR"
+    ],
+    "uncached": [
+      "SEQ_GAP",
+      "SEQ_CONFLICT",
+      "COMMAND_LIMIT"
+    ],
+    "futureM2_4": [
+      "NOT_YOUR_TURN",
+      "CARD_NOT_IN_HAND",
+      "ILLEGAL_CARD",
+      "ANNOUNCE_NOT_ALLOWED",
+      "MATCH_NOT_ACTIVE"
+    ],
+    "definedButNotSentInM2_3": [
+      "NOT_WAITING",
+      "RATE_LIMITED"
+    ],
+    "milestone": "M2.3",
+    "live": true
+  },
+  "projectedEventTypes": [
+    "deckStarted",
+    "dealStarted",
+    "turnStarted",
+    "cardPlayed",
+    "announcementsResolved",
+    "scoreAwarded",
+    "deckTallied",
+    "matchEnded"
+  ],
+  "cardId": {
+    "encoding": "suit * 10 + rankIndex",
+    "suits": [
+      "Oros",
+      "Copas",
+      "Espadas",
+      "Bastos"
+    ],
+    "ranks": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      10,
+      11,
+      12
+    ],
+    "range": [
+      0,
+      39
+    ]
+  },
+  "closeCodes": [
+    {
+      "code": 4000,
+      "meaning": "Server-initiated removal: waiting-TTL expiry, Ready-timeout removal, match abort, command limit, failed match start",
+      "source": "Colyseus CloseCode.CONSENTED",
+      "milestone": "M2.3",
+      "live": true
+    },
+    {
+      "code": 4001,
+      "meaning": "Server shutdown (Colyseus default graceful shutdown)",
+      "source": "Colyseus CloseCode.SERVER_SHUTDOWN",
+      "milestone": "M2.3",
+      "live": true
+    },
+    {
+      "code": 4002,
+      "meaning": "Invalid message payload, unknown message type, or the close that follows a WebSocket join error frame",
+      "source": "Colyseus CloseCode.WITH_ERROR",
+      "milestone": "M2.3",
+      "live": true
+    }
+  ],
+  "csharpSdk": {
+    "version": "TBD",
+    "verification": "U-2: pin a Colyseus Unity SDK release that targets the server's 0.18.x protocol and verify at source before use (Q-10).",
+    "live": false,
+    "milestone": "U-2"
+  },
+  "closeCodeRule": "Any close code means this room has ended for the client; none of them is an instruction to reconnect in M2.3. Treat unlisted codes the same way.",
+  "roomRequests": {
+    "live": false,
+    "note": "The client must not use room.request(): no request handlers exist; an unknown request type receives an error reply without a close."
+  }
+}

@@ -1,7 +1,7 @@
 # Zellige Server — Project Context
 
 **Entry point for every development session.** Read this first, then the documents it links to.
-**Last updated:** 2026-12-01 · **Baseline:** `main` at `52dfbb9` (documentation commit on top of the M2.2 code baseline `bc0bf86`)
+**Last updated:** 2026-12-01 · **Baseline:** `main` at `5352bab` (M2.3 plan rev 4 committed). **M2.3 implementation is in the working tree, not yet committed** (the owner commits).
 
 ---
 
@@ -35,11 +35,11 @@ Design: [`docs/architecture/M2-A_Multiplayer_Architecture.md`](docs/architecture
 | **M2-A** | Multiplayer architecture and protocol specification | **Frozen, revision 7** |
 | **M2.1** | Pure protocol layer (`src/protocol/` codes, DTOs, hand-written validators, `PROTOCOL_VERSION`), projection (`src/projection/`), `CommandLog` (`src/commands/`), `CryptoRandomSource` (`src/rng/`) | Done — commit `699d56e` |
 | **M2.2** | Guest identity and authentication (`src/identity/`, `src/protocol/authErrors.ts`): guest/refresh/session HTTP router, HS256 guest and join tokens, single-use join-token replay store, matchmaking `onAuth` body, display-name sanitiser, rate limiters, strict secret loading | Done — commit `bc0bf86`; contract **frozen revision 5**; independent reviews passed |
-| **M2.3** | Colyseus integration: `RondaRoom`, `GuestRegistry`, D15 matchmaking, Ready/TR13, synchronous start, timers, public error sanitisation, single-process config, template removal, Unity Client Contract | **All 13 decisions resolved (Decision Record rev 7). Owner answered plan questions Q-1–Q-7, Q-6a, Q-10, N-1 (2026-12-01). Implementation plan revision 4 is a DRAFT awaiting owner review and approval; no plan question is open. Implementation NOT authorised.** |
+| **M2.3** | Colyseus integration: `RondaRoom`, `GuestRegistry`, D15 matchmaking, Ready/TR13, synchronous start, timers, public error sanitisation, single-process config, template removal, Unity Client Contract | **Implemented in the working tree (authorised 2026-12-01), following plan rev 4; Gates 1, 2 and 3 passed; review fixes applied; L-1 accepted as a documented deviation, I-1 fixed; see `docs/reports/M2.3_Implementation_Report.md`. Not committed.** |
 | M2.4 – M2.9 | Gameplay commands; reconnection; private rooms; (AFK, if approved); operability; deployment | Not started |
 | U-1 – U-4 | Unity client milestones (separate approval) | Not started |
 
-Test baseline at `bc0bf86`: **710 passing** (`npm test`); `tsc --noEmit` and `npm run build` clean.
+Test status (M2.3 working tree): **1034 passing** (`npm test`, incl. unit, integration and contract-drift suites); `tsc --noEmit` and `npm run build` clean. (Baseline at `bc0bf86` was 710.)
 
 ## 4. Approved decisions and important deferrals
 
@@ -81,7 +81,7 @@ npx.cmd tsc --noEmit -p tsconfig.json       # type check (src + test)
 npm.cmd run build                           # compile src/ to build/ (gitignored)
 git diff --check                            # whitespace check before handing over for review
 ```
-`npm start` runs `tsx watch src/index.ts`. Until M2.3 is implemented it still starts the Colyseus starter template.
+`npm start` runs `tsx watch src/index.ts` and needs `GUEST_TOKEN_KID` and `GUEST_TOKEN_SECRET_FILE` (see `README.md`); without them the server refuses to start.
 
 ## 7. Important paths
 
@@ -90,15 +90,17 @@ git diff --check                            # whitespace check before handing ov
 | `src/game/` | M1 engine — **frozen baseline**; golden master must stay unchanged |
 | `src/protocol/`, `src/projection/`, `src/commands/`, `src/rng/` | M2.1 — **frozen baseline** (`authErrors.ts` belongs to M2.2) |
 | `src/identity/` | M2.2 identity and authentication |
-| `src/app.config.ts`, `src/index.ts`, `src/rooms/` | Server wiring and rooms — still the Colyseus starter template until M2.3 |
-| `test/` | mocha suites mirroring `src/` (`test/identity/` for M2.2) |
-| `ecosystem.config.cjs` | PM2 config (currently one process per CPU — correction approved for M2.3, decision 12) |
+| `src/app.config.ts`, `src/index.ts` | Server wiring (`createAppConfig`) and entry point (boot guard, composition, error sanitisation) — M2.3 |
+| `src/server/` | M2.3 composition root, boot guard, `DrainState`, `GuestRegistry`, public error sanitisation, diagnostics |
+| `src/rooms/` | M2.3 `RondaRoom`, lobby state machine, room config and messages, public Schema |
+| `test/` | mocha suites mirroring `src/`; `test/integration/` boots real servers; `test/contract/` is the contract-drift test |
+| `ecosystem.config.cjs` | PM2 config: exactly one instance (decision 12) |
 | `loadtest/` | Starter load-test example — **known-stale**, deferred (decision 11-c) |
 | `docs/architecture/` | `M2-A_Multiplayer_Architecture.md` (frozen r7) |
 | `docs/decisions/` | `M2.2_Decision_Contract.md` (frozen r5), `M2.3_Decision_Record.md` (r7, complete) |
-| `docs/planning/` | `M2.3_Implementation_Plan.md` (**DRAFT — not owner-approved**) |
-| `docs/reports/` | `M2.2_Fresh_Readiness_Assessment.md` |
-| `docs/contracts/` | Unity Client Contract — **future M2.3 deliverable (not yet written)** |
+| `docs/planning/` | `M2.3_Implementation_Plan.md` (revision 4, owner-approved 2026-12-01; header label unchanged so its hash stays `2afd01a7…c29a`) |
+| `docs/reports/` | `M2.2_Fresh_Readiness_Assessment.md`, `M2.3_Implementation_Report.md` |
+| `docs/contracts/` | `Unity_Client_Contract.md` + `Unity_Client_Contract.json` (contractVersion 1.0.0, checked by the drift test) |
 
 **Document integrity (SHA-256 of the committed bytes, LF line endings):**
 
@@ -130,10 +132,10 @@ Working practice the owner has established:
 - Reviews described as read-only create and edit nothing (inline probes only) and report any generated ignored files such as `build/`.
 - When the owner asks for an independent review "in a separate agent", start a fresh agent with the owner's instructions verbatim plus self-contained context.
 
-## 9. Known limitations and technical debt (at `bc0bf86`)
+## 9. Known limitations and technical debt (M2.3 working tree)
 
-- M2.2 identity is **not yet wired** into Colyseus; the Colyseus starter template (`MyRoom`, `/hi`, `/api/hello`, `/monitor`, playground at `/` when `NODE_ENV` is not `production`) is still live. Removal is approved for M2.3 (decision 11).
-- `ecosystem.config.cjs` starts one process per CPU, which would break the in-process design; correction approved for M2.3 (decision 12).
+- M2.3 provisional behaviour: any departure after match start aborts the match (`match_finished {abandoned, -1}`); no reconnection, no gameplay commands (M2.4/M2.5). A started match cannot progress.
+- The boot guard detects a second PM2 instance but not two separate containers; production must run a single replica (M2.9).
 - `loadtest/example.ts` and the `loadtest` script target `my_room` without authentication — known-stale.
 - `.env.development` and `.env.production` are tracked despite `.env.*` in `.gitignore` (they contain only a `SAMPLE` key). Never put secrets in them.
 - Colyseus reflects any CORS origin with credentials allowed on every response (M2.9 hardening item).
@@ -146,6 +148,6 @@ Working practice the owner has established:
 
 ## 10. Next planned action
 
-1. The owner reviews and commits the pending documentation changes (plan revision 4, this file, `.gitattributes`).
-2. The owner reviews `docs/planning/M2.3_Implementation_Plan.md` **revision 4** (DRAFT) and approves (or revises) it.
-3. Only after explicit authorisation: M2.3 implementation, following the approved plan and its verification gates.
+1. The owner reviews the M2.3 implementation report (`docs/reports/M2.3_Implementation_Report.md`) and the working-tree changes, then commits and pushes them.
+2. Next milestone candidates: M2.4 (gameplay commands) on the server, and the Unity integration milestones (U-1 session seam, U-2 C# SDK spike) against `docs/contracts/Unity_Client_Contract.md` — each needs separate owner approval.
+3. No deployment: production endpoints remain unconfigured until separately authorised M2.9 work.
