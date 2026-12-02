@@ -27,8 +27,13 @@ const SEED = 4242;
 
 const registry = new FakeGuestRegistry();
 const drain = new FakeDrainState();
-const timings = { waitingTtlMs: DEFAULT_TTL_MS, readyTimeoutMs: DEFAULT_READY_MS };
-const limits = { maxCommandsPerSeat: 2000 };
+const timings: { waitingTtlMs: number; readyTimeoutMs: number; inactivityAbortMs?: number; finishedLingerMs?: number } = {
+  waitingTtlMs: DEFAULT_TTL_MS,
+  readyTimeoutMs: DEFAULT_READY_MS,
+};
+const limits: { maxCommandsPerSeat: number; commandBurst?: number; commandsPerSecond?: number } = { maxCommandsPerSeat: 2000 };
+/** Controllable monotonic clock for the per-seat limiters (`deps.now`). */
+const clock = { t: 0 };
 
 const TOKEN = /^g:([0-9a-f-]{36}):(.{1,20})$/;
 const fakeDeps: RoomDeps = {
@@ -41,6 +46,7 @@ const fakeDeps: RoomDeps = {
   drain,
   timings,
   limits,
+  now: () => clock.t,
   rngFactory: () => new DotNetRandom(SEED),
 };
 
@@ -127,7 +133,12 @@ describe("rooms/RondaRoom: Colyseus smoke test (Work Stage 1)", function () {
     drain.draining = false;
     timings.waitingTtlMs = DEFAULT_TTL_MS;
     timings.readyTimeoutMs = DEFAULT_READY_MS;
+    delete timings.inactivityAbortMs;
+    delete timings.finishedLingerMs;
     limits.maxCommandsPerSeat = 2000;
+    delete limits.commandBurst;
+    delete limits.commandsPerSecond;
+    clock.t = 0;
     colyseus.sdk.auth.token = undefined as unknown as string;
   });
 
@@ -466,11 +477,32 @@ describe("rooms/RondaRoom: Colyseus smoke test (Work Stage 1)", function () {
     assert.deepStrictEqual(registry.snapshot().map((e) => e.guestId), [b.guestId]);
     await b.room.leave();
   });
-  it("Q-1: an unregistered message type (resync) before the start → sender closed with 4002 (a leave), no log line names the room or a session", async () => {
+  it("AM-5: a set_ready burst beyond the bucket gets RATE_LIMITED (not cached); the same seq succeeds after the clock advances", async () => {
+    limits.commandBurst = 2;
+    limits.commandsPerSecond = 1;
+    const [a, b] = await fullRoom();
+    a.room.send("set_ready", { seq: 1, ready: true, rosterVersion: 2 });
+    a.room.send("set_ready", { seq: 2, ready: false, rosterVersion: 2 });
+    a.room.send("set_ready", { seq: 3, ready: true, rosterVersion: 2 });
+    await waitFor("three results", () => messagesOf(a, "command_result").length === 3);
+    assert.deepStrictEqual(messagesOf(a, "command_result"), [
+      { seq: 1, ok: true }, { seq: 2, ok: true }, { seq: 3, ok: false, code: "RATE_LIMITED" },
+    ]);
+    assert.strictEqual(serverRoom(b).lobby.seatOf(a.room.sessionId).commandLog.lastSeq, 2, "seq 3 not consumed");
+    assert.strictEqual(a.leaveCodes.length, 0, "no removal for RATE_LIMITED");
+    clock.t += 1000;
+    a.room.send("set_ready", { seq: 3, ready: true, rosterVersion: 2 });
+    await waitFor("fourth result", () => messagesOf(a, "command_result").length === 4);
+    assert.deepStrictEqual(messagesOf(a, "command_result")[3], { seq: 3, ok: true });
+    await a.room.leave();
+    await b.room.leave();
+  });
+
+  it("Q-1: an unregistered message type before the start → sender closed with 4002 (a leave), no log line names the room or a session", async () => {
     const [a, b] = await fullRoom();
     issued.push(a.room.roomId, a.room.sessionId, b.room.sessionId);
     a.room.reconnection.enabled = false; // the client side's reconnect attempts are not under test
-    a.room.send("resync", { fromEventSeq: 0 });
+    a.room.send("no_such_message", { x: 1 });
     await waitFor("A closed", () => a.leaveCodes.length === 1);
     assert.deepStrictEqual(a.leaveCodes, [4002]);
     await waitFor("presence left to B", () => messagesOf(b, "presence").some((m) => m.status === "left"));
@@ -478,5 +510,169 @@ describe("rooms/RondaRoom: Colyseus smoke test (Work Stage 1)", function () {
     assert.strictEqual(serverRoom(b).lobby.rosterVersion, 3);
     assert.deepStrictEqual(registry.snapshot().map((e) => e.guestId), [b.guestId]);
     await b.room.leave();
+  });
+
+  // -------------------------------------------------------------------------
+  // M2.4 smoke tests (the exhaustive wire suites belong to the Integration-test agent)
+  // -------------------------------------------------------------------------
+
+  async function startedRoom(): Promise<[Player, Player]> {
+    const [a, b] = await fullRoom();
+    a.room.send("set_ready", { seq: 1, ready: true, rosterVersion: 2 });
+    b.room.send("set_ready", { seq: 1, ready: true, rosterVersion: 2 });
+    await waitFor("snapshots", () => messagesOf(a, "match_snapshot").length === 1 && messagesOf(b, "match_snapshot").length === 1);
+    return [a, b];
+  }
+
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const legalOf = (p: Player): string[] => messagesOf(p, "match_snapshot")[0].legalCardIds;
+
+  it("M2.4 resync in Waiting: no reply, still connected", async () => {
+    const a = await join("Alice");
+    a.room.send("resync", { lastEventSeq: 0 });
+    await sleep(150);
+    assert.strictEqual(messagesOf(a, "match_snapshot").length, 0);
+    assert.strictEqual(a.leaveCodes.length, 0);
+    assert.strictEqual(serverRoom(a).lobby.seats.length, 1);
+    await a.room.leave();
+  });
+
+  it("M2.4 play_card: sender gets command_result then match_events, both seats then get turn_options; the opponent never gets command_result", async () => {
+    const [a, b] = await startedRoom();
+    const players = [a, b];
+    const mover = players[messagesOf(a, "match_snapshot")[0].currentPlayer];
+    const other = mover === a ? b : a;
+    const before = [mover, other].map((p) => p.inbox.length);
+    mover.room.send("play_card", { seq: 2, cardId: legalOf(mover)[0] });
+    await waitFor("turn_options to both", () => messagesOf(a, "turn_options").length === 1 && messagesOf(b, "turn_options").length === 1);
+    const kinds = (p: Player, from: number) => p.inbox.slice(from).map((m) => m.type);
+    assert.deepStrictEqual(kinds(mover, before[0]), ["command_result", "match_events", "turn_options"]);
+    assert.deepStrictEqual(kinds(other, before[1]), ["match_events", "turn_options"]);
+    assert.deepStrictEqual(messagesOf(mover, "command_result").at(-1), { seq: 2, ok: true });
+    assert.strictEqual(messagesOf(other, "command_result").length, 1, "only its own set_ready result");
+    const room = serverRoom(a);
+    assert.strictEqual(messagesOf(a, "turn_options")[0].eventSeq, room.lobby.lastEventSeq);
+    await a.room.leave();
+    await waitFor("closed", () => b.leaveCodes.length === 1);
+  });
+
+  it("M2.4 resync after the start returns a snapshot carrying yourLastSeq", async () => {
+    const [a, b] = await startedRoom();
+    a.room.send("resync", { lastEventSeq: 0 });
+    await waitFor("second snapshot", () => messagesOf(a, "match_snapshot").length === 2);
+    const snap = messagesOf(a, "match_snapshot")[1];
+    assert.strictEqual(snap.yourLastSeq, 1);
+    assert.strictEqual(snap.phase, "InProgress");
+    await a.room.leave();
+    await waitFor("closed", () => b.leaveCodes.length === 1);
+  });
+
+  it("M2.4 inactivity (AM-1/AM-2): abort at the deadline; a rejected command does not postpone it", async () => {
+    timings.inactivityAbortMs = 600;
+    const [a, b] = await fullRoom();
+    const roomId = a.room.roomId;
+    a.room.send("set_ready", { seq: 1, ready: true, rosterVersion: 2 });
+    b.room.send("set_ready", { seq: 1, ready: true, rosterVersion: 2 });
+    const t0 = Date.now();
+    await waitFor("snapshots", () => messagesOf(a, "match_snapshot").length === 1 && messagesOf(b, "match_snapshot").length === 1);
+    const players = [a, b];
+    const turn = messagesOf(a, "match_snapshot")[0].currentPlayer;
+    const idle = players[1 - turn];
+    await sleep(350);
+    idle.room.send("play_card", { seq: 2, cardId: legalOf(players[turn])[0] });
+    await waitFor("NOT_YOUR_TURN", () => messagesOf(idle, "command_result").some((m) => m.code === "NOT_YOUR_TURN"));
+    await waitFor("both closed", () => a.leaveCodes.length === 1 && b.leaveCodes.length === 1, 3000);
+    assert.ok(Date.now() - t0 < 600 + 300, "the rejected command did not postpone the deadline");
+    for (const p of players) {
+      assert.deepStrictEqual(messagesOf(p, "match_finished").map((m) => [m.reason, m.winnerSeat]), [["abandoned", -1]]);
+      assert.deepStrictEqual(p.leaveCodes, [SERVER_REMOVAL_CLOSE_CODE]);
+    }
+    await waitFor("registry empty", () => registry.size === 0);
+    await waitFor("room gone", () => colyseus.getRoomById(roomId) === undefined);
+  });
+
+  it("M2.4 inactivity: an applied play_card restarts the timer", async () => {
+    timings.inactivityAbortMs = 600;
+    const [a, b] = await fullRoom();
+    a.room.send("set_ready", { seq: 1, ready: true, rosterVersion: 2 });
+    b.room.send("set_ready", { seq: 1, ready: true, rosterVersion: 2 });
+    const t0 = Date.now();
+    await waitFor("snapshots", () => messagesOf(a, "match_snapshot").length === 1 && messagesOf(b, "match_snapshot").length === 1);
+    const players = [a, b];
+    const mover = players[messagesOf(a, "match_snapshot")[0].currentPlayer];
+    await sleep(350);
+    mover.room.send("play_card", { seq: 2, cardId: legalOf(mover)[0] });
+    await waitFor("played", () => messagesOf(a, "turn_options").length === 1);
+    await waitFor("both closed", () => a.leaveCodes.length === 1 && b.leaveCodes.length === 1, 4000);
+    assert.ok(Date.now() - t0 >= 350 + 600 - 50, "restarted by the applied command");
+    assert.deepStrictEqual(messagesOf(a, "match_finished").map((m) => m.reason), ["abandoned"]);
+  });
+
+  /** Two bots play the first legal card until the match ends; returns when both got `match_finished`. */
+  async function playToEnd(a: Player, b: Player): Promise<void> {
+    const players = [a, b];
+    const seqs = [1, 1];
+    const handled: unknown[] = [null, null];
+    const snap = messagesOf(a, "match_snapshot")[0];
+    const first = players[snap.currentPlayer];
+    const initial = { eventSeq: -1, legalCardIds: snap.legalCardIds };
+    seqs[snap.currentPlayer] += 1;
+    first.room.send("play_card", { seq: seqs[snap.currentPlayer], cardId: initial.legalCardIds[0] });
+    const deadline = Date.now() + 25_000;
+    while (messagesOf(a, "match_finished").length === 0 || messagesOf(b, "match_finished").length === 0) {
+      if (Date.now() > deadline) assert.fail("match did not finish in time");
+      for (let i = 0; i < 2; i++) {
+        const opts = messagesOf(players[i], "turn_options").at(-1);
+        if (opts === undefined || handled[i] === opts.eventSeq || opts.legalCardIds.length === 0) continue;
+        handled[i] = opts.eventSeq;
+        seqs[i] += 1;
+        players[i].room.send("play_card", { seq: seqs[i], cardId: opts.legalCardIds[0] });
+      }
+      await sleep(2);
+    }
+  }
+
+  it("M2.4 Finished lifecycle: match_finished normal to both, Schema Finished, registry released, resync answers with result, then linger closes with 4000", async () => {
+    limits.commandBurst = 10_000;
+    limits.commandsPerSecond = 10_000;
+    timings.finishedLingerMs = 700;
+    const [a, b] = await startedRoom();
+    const roomId = a.room.roomId;
+    await playToEnd(a, b);
+    const fa = messagesOf(a, "match_finished"), fb = messagesOf(b, "match_finished");
+    assert.strictEqual(fa.length, 1);
+    assert.deepStrictEqual(fa, fb);
+    assert.strictEqual(fa[0].reason, "normal");
+    for (const p of [a, b]) {
+      const order = p.inbox.map((m) => m.type).filter((t) => t === "match_events" || t === "match_finished" || t === "turn_options");
+      assert.deepStrictEqual(order.slice(-2), ["match_events", "match_finished"], "no turn_options after the final events (AM-3)");
+    }
+    assert.strictEqual(fa[0].finalEventSeq, messagesOf(a, "match_events").at(-1).toSeq);
+    await waitFor("schema Finished", () => a.room.state.phase === "Finished");
+    assert.strictEqual(registry.size, 0);
+    a.room.send("resync", { lastEventSeq: 0 });
+    await waitFor("resync snapshot", () => messagesOf(a, "match_snapshot").length === 2);
+    const snap = messagesOf(a, "match_snapshot")[1];
+    assert.strictEqual(snap.phase, "Finished");
+    assert.deepStrictEqual(snap.result, fa[0]);
+    await waitFor("both closed", () => a.leaveCodes.length === 1 && b.leaveCodes.length === 1, 4000);
+    assert.deepStrictEqual([a.leaveCodes, b.leaveCodes], [[SERVER_REMOVAL_CLOSE_CODE], [SERVER_REMOVAL_CLOSE_CODE]]);
+    await waitFor("room gone", () => colyseus.getRoomById(roomId) === undefined);
+    assert.strictEqual(messagesOf(a, "match_finished").length, 1, "no second match_finished");
+  });
+
+  it("M2.4 departure during the linger: the other seat gets presence{left}; no abort, no second match_finished", async () => {
+    limits.commandBurst = 10_000;
+    limits.commandsPerSecond = 10_000;
+    timings.finishedLingerMs = 5000;
+    const [a, b] = await startedRoom();
+    await playToEnd(a, b);
+    await b.room.leave();
+    await waitFor("presence left", () => messagesOf(a, "presence").some((m) => m.status === "left"));
+    assert.deepStrictEqual(messagesOf(a, "presence").at(-1), { seat: 1, status: "left" });
+    assert.strictEqual(messagesOf(a, "match_finished").length, 1);
+    assert.strictEqual(a.leaveCodes.length, 0, "A stays during the linger");
+    assert.strictEqual(serverRoom(a).lobby.phase, "Finished");
+    await a.room.leave();
   });
 });

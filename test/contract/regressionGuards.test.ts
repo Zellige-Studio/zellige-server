@@ -80,3 +80,75 @@ describe("regression guards: M2.3 server code", () => {
     assert.ok(injected.roomDeps.rngFactory() instanceof DotNetRandom, "test injection is honoured");
   });
 });
+
+/**
+ * M2.4 additions (Implementation Plan rev 1, §5.1: AM-8 `matchStart` guard, G-5 limiter source
+ * search, I-4 guard coverage of the new files, "no await" in the gameplay core).
+ */
+describe("regression guards: M2.4 additions", () => {
+  const strip = (code: string): string => code.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+  const read = (path: string): string => strip(readFileSync(join(ROOT, path), "utf8"));
+
+  it("I-4: the scan covers the new M2.4 modules", () => {
+    const paths = serverSources().map((s) => s.path);
+    for (const expected of ["src/rooms/gameplay.ts", "src/rooms/commandRateLimiter.ts", "src/rooms/sealedAnnouncements.ts", "src/rooms/gameplayPorts.ts"]) {
+      assert.ok(paths.includes(expected), expected);
+    }
+  });
+
+  it("AM-8: the production composition has no matchStart seam; only an explicit test input creates it", () => {
+    const production = services();
+    assert.ok(!("matchStart" in production.roomDeps), "no matchStart key in the production roomDeps");
+    assert.strictEqual(production.roomDeps.matchStart, undefined);
+    assert.ok(Object.isFrozen(production.roomDeps), "roomDeps is frozen");
+    const secret = new TextEncoder().encode(randomBytes(32).toString("base64") + "\n");
+    const scripted = createServerServices({
+      env: { GUEST_TOKEN_KID: "g-guard", GUEST_TOKEN_SECRET_FILE: "/guard/secret" },
+      readFile: () => secret,
+      clock: systemClock,
+      matchStart: () => ({ firstDealer: 1 }),
+    });
+    assert.ok("matchStart" in scripted.roomDeps, "a test input does create it");
+  });
+
+  it("AM-8: neither the entry point nor the app wiring mentions matchStart or a test clock", () => {
+    for (const file of ["src/index.ts", "src/app.config.ts"]) {
+      const code = read(file);
+      assert.ok(!/matchStart/.test(code), `${file} must not mention matchStart`);
+      assert.ok(!/\bnow\s*:/.test(code), `${file} must not inject a time source`);
+    }
+  });
+
+  it("AM-8: matchStart is read in exactly one place of the room (the match start) and never from client data", () => {
+    const room = read("src/rooms/RondaRoom.ts");
+    assert.strictEqual((room.match(/matchStart/g) ?? []).length, 1);
+    assert.match(room, /deps\.matchStart\?\.\(\)/);
+  });
+
+  it("G-5: the limiter has no randomness, clock, timer, await or logging", () => {
+    const code = read("src/rooms/commandRateLimiter.ts");
+    for (const forbidden of [/Math\.random/, /\bDate\b/, /\bperformance\b/, /setTimeout|setInterval/, /\bawait\b|\basync\b/, /\bconsole\b/]) {
+      assert.ok(!forbidden.test(code), `commandRateLimiter.ts contains ${forbidden}`);
+    }
+  });
+
+  it("the gameplay core and the sealed-announcement module are synchronous and clock-free", () => {
+    for (const file of ["src/rooms/gameplay.ts", "src/rooms/sealedAnnouncements.ts", "src/rooms/lobby.ts"]) {
+      const code = read(file);
+      for (const forbidden of [/Math\.random/, /\bDate\b/, /\bperformance\b/, /\bawait\b|\basync\b/, /\bconsole\b/, /\bbroadcast\s*\(/, /\ballowReconnection\s*\(/]) {
+        assert.ok(!forbidden.test(code), `${file} contains ${forbidden}`);
+      }
+    }
+  });
+
+  it("no command path of the room awaits between the gate and the sends (R13)", () => {
+    const room = read("src/rooms/RondaRoom.ts");
+    for (const handler of ["onSetReady", "onPlayCard", "onAnnounce", "onResync", "enterFinished", "onInactivityExpired", "onLingerExpired"]) {
+      const start = room.indexOf(`private ${handler}(`);
+      assert.ok(start >= 0, `${handler} exists`);
+      const next = room.indexOf("\n    private ", start + 10);
+      const body = room.slice(start, next < 0 ? undefined : next);
+      assert.ok(!/\bawait\b/.test(body), `${handler} must not await`);
+    }
+  });
+});

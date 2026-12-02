@@ -18,7 +18,16 @@ import {
   type NewSeat,
   type SetReadyOutcome,
 } from "../../src/rooms/lobby.js";
-import { SEAT_COUNT } from "../../src/rooms/roomConfig.js";
+import {
+  COMMAND_BURST,
+  COMMANDS_PER_SECOND,
+  DEFAULT_ROOM_LIMITS,
+  DEFAULT_ROOM_TIMINGS,
+  FINISHED_LINGER_MS,
+  INACTIVITY_ABORT_MS,
+  RESYNC_MIN_INTERVAL_MS,
+  SEAT_COUNT,
+} from "../../src/rooms/roomConfig.js";
 import { installConsoleGuard } from "../identity/support/fixtures.js";
 import { FakeGuestRegistry, FakeScheduler } from "./support/fakes.js";
 
@@ -32,6 +41,8 @@ function newSeat(tag?: string, maxCommands = 5): NewSeat {
     reservationId: `res-${id}`,
     displayName: `Name ${id}`,
     commandLog: new CommandLog({ maxCommands }),
+    commandLimiter: { tryTake: () => true },
+    resyncLimiter: { allow: () => true },
   };
 }
 
@@ -41,6 +52,7 @@ function forceReady(seat: LobbySeat): void {
 }
 
 const KEEP = { waitingTtl: "keep", readyTimeout: "keep" };
+const STOP_ALL = { waitingTtl: "stop", readyTimeout: "stop", inactivity: "stop", linger: "stop" };
 
 /** Invariants of decisions 3a and 4. */
 function assertTimerInvariant(lobby: Lobby): void {
@@ -113,7 +125,7 @@ class Glue {
   ready(sessionId: string, ready: boolean, rosterVersion = this.lobby.rosterVersion, seq?: number): SetReadyOutcome {
     const s = seq ?? (this.seqs.get(sessionId) ?? 0) + 1;
     if (seq === undefined) this.seqs.set(sessionId, s);
-    const out = this.lobby.handleSetReady(sessionId, { seq: s, ready, rosterVersion });
+    const out = this.lobby.handleSetReady(sessionId, { seq: s, ready, rosterVersion }, this.scheduler.now);
     if (out.kind === "accepted" && this.lobby.canStart(this.draining)) this.start();
     return out;
   }
@@ -122,7 +134,7 @@ class Glue {
     const begun = this.lobby.beginStart();
     this.timers.apply(begun.timers);
     for (const s of begun.seats) this.registry.markInMatch(s.guestId, s.reservationId);
-    this.lobby.completeStart(7);
+    this.timers.apply(this.lobby.completeStart(7).timers);
     this.log.push(`start@${this.scheduler.now}`);
   }
 }
@@ -378,7 +390,7 @@ describe("rooms/lobby: pure lobby state machine", () => {
       const r = lobby.expireWaitingTtl();
       assert.ok(r !== null);
       assert.deepStrictEqual(r.removed.map((s) => s.sessionId), [a.sessionId]);
-      assert.deepStrictEqual(r.timers, { waitingTtl: "stop", readyTimeout: "stop" });
+      assert.deepStrictEqual(r.timers, STOP_ALL);
       assert.strictEqual(lobby.phase, "Closed");
       assert.strictEqual(lobby.size, 0);
       assert.strictEqual(lobby.rosterVersion, version, "closing is not a roster change");
@@ -405,7 +417,7 @@ describe("rooms/lobby: pure lobby state machine", () => {
       lobby.addSeat(newSeat());
       const r = lobby.close();
       assert.strictEqual(r.removed.length, 2);
-      assert.deepStrictEqual(r.timers, { waitingTtl: "stop", readyTimeout: "stop" });
+      assert.deepStrictEqual(r.timers, STOP_ALL);
       assert.strictEqual(lobby.close().removed.length, 0);
       assert.strictEqual(lobby.phase, "Closed");
       assert.deepStrictEqual(lobby.timerState(), { waitingTtl: false, readyTimeout: false });
@@ -563,17 +575,17 @@ describe("rooms/lobby: pure lobby state machine", () => {
       const g = new Glue(3);
       const a = g.join("a");
       g.join("b");
-      const ok = g.lobby.handleSetReady(a.sessionId, { seq: 1, ready: true, rosterVersion: 2 });
-      const stale = g.lobby.handleSetReady(a.sessionId, { seq: 2, ready: false, rosterVersion: 1 });
-      const okRetry = g.lobby.handleSetReady(a.sessionId, { seq: 1, ready: true, rosterVersion: 2 });
-      const staleRetry = g.lobby.handleSetReady(a.sessionId, { seq: 2, ready: false, rosterVersion: 1 });
+      const ok = g.lobby.handleSetReady(a.sessionId, { seq: 1, ready: true, rosterVersion: 2 }, 0);
+      const stale = g.lobby.handleSetReady(a.sessionId, { seq: 2, ready: false, rosterVersion: 1 }, 0);
+      const okRetry = g.lobby.handleSetReady(a.sessionId, { seq: 1, ready: true, rosterVersion: 2 }, 0);
+      const staleRetry = g.lobby.handleSetReady(a.sessionId, { seq: 2, ready: false, rosterVersion: 1 }, 0);
       assert.strictEqual(okRetry.kind, "replay");
       assert.strictEqual(resultOf(okRetry), resultOf(ok), "the identical stored object");
       assert.strictEqual(resultOf(staleRetry), resultOf(stale));
       assert.ok(Object.isFrozen(resultOf(ok)));
-      const conflict = g.lobby.handleSetReady(a.sessionId, { seq: 1, ready: false, rosterVersion: 2 });
+      const conflict = g.lobby.handleSetReady(a.sessionId, { seq: 1, ready: false, rosterVersion: 2 }, 0);
       assert.deepStrictEqual([conflict.kind, resultOf(conflict)], ["conflict", { seq: 1, ok: false, code: "SEQ_CONFLICT" }]);
-      const gap = g.lobby.handleSetReady(a.sessionId, { seq: 5, ready: true, rosterVersion: 2 });
+      const gap = g.lobby.handleSetReady(a.sessionId, { seq: 5, ready: true, rosterVersion: 2 }, 0);
       assert.deepStrictEqual([gap.kind, resultOf(gap)], ["gap", { seq: 5, ok: false, code: "SEQ_GAP", expectedSeq: 3 }]);
       assert.strictEqual(g.lobby.seatOf(a.sessionId).ready, true, "replays, conflicts and gaps change nothing");
     });
@@ -587,7 +599,7 @@ describe("rooms/lobby: pure lobby state machine", () => {
 
     it("an unseated sender is ignored (nothing consumed)", () => {
       const g = new Glue();
-      assert.deepStrictEqual(g.lobby.handleSetReady("nobody", { seq: 1, ready: true, rosterVersion: 0 }), { kind: "unseated" });
+      assert.deepStrictEqual(g.lobby.handleSetReady("nobody", { seq: 1, ready: true, rosterVersion: 0 }, 0), { kind: "unseated" });
     });
 
     it("after the start: MATCH_ALREADY_STARTED (cached); the flag and the frozen rosterVersion are unchanged", () => {
@@ -599,7 +611,7 @@ describe("rooms/lobby: pure lobby state machine", () => {
       const version = g.lobby.rosterVersion;
       const out = g.ready(a.sessionId, false, version);
       assert.deepStrictEqual([out.kind, resultOf(out)], ["rejected", { seq: 2, ok: false, code: "MATCH_ALREADY_STARTED" }]);
-      assert.strictEqual(resultOf(g.lobby.handleSetReady(a.sessionId, { seq: 2, ready: false, rosterVersion: version })), resultOf(out));
+      assert.strictEqual(resultOf(g.lobby.handleSetReady(a.sessionId, { seq: 2, ready: false, rosterVersion: version }, 0)), resultOf(out));
       assert.strictEqual(g.lobby.seatOf(a.sessionId).ready, true);
       assert.strictEqual(g.lobby.rosterVersion, version);
     });
@@ -646,10 +658,12 @@ describe("rooms/lobby: pure lobby state machine", () => {
       assert.throws(() => lobby.completeStart(3), LobbyStateError);
       const begun = lobby.beginStart();
       assert.strictEqual(lobby.phase, "Starting");
-      assert.deepStrictEqual(begun.timers, { waitingTtl: "stop", readyTimeout: "stop" });
+      assert.deepStrictEqual(begun.timers, STOP_ALL);
       assert.deepStrictEqual(begun.seats.map((s) => s.seat), [0, 1]);
       assert.strictEqual(lobby.canStart(false), false);
-      assert.deepStrictEqual(lobby.completeStart(12), { fromSeq: 1, toSeq: 12 });
+      assert.deepStrictEqual(lobby.completeStart(12), {
+        fromSeq: 1, toSeq: 12, timers: { waitingTtl: "keep", readyTimeout: "keep", inactivity: "start" },
+      });
       assert.strictEqual(lobby.phase, "InProgress");
       assert.strictEqual(lobby.lastEventSeq, 12);
       assert.throws(() => lobby.completeStart(1), LobbyStateError);
@@ -799,13 +813,13 @@ describe("rooms/lobby: pure lobby state machine", () => {
     it("L-1: the command at the limit → COMMAND_LIMIT, not executed, not recorded; no state changes before the removal", () => {
       const { g, a, b } = atLimit();
       const before = { roster: g.lobby.rosterSnapshot(), last: a.commandLog.lastSeq };
-      const out = g.lobby.handleSetReady(a.sessionId, { seq: 4, ready: true, rosterVersion: 2 });
+      const out = g.lobby.handleSetReady(a.sessionId, { seq: 4, ready: true, rosterVersion: 2 }, 0);
       assert.deepStrictEqual([out.kind, resultOf(out)], ["limit", { seq: 4, ok: false, code: "COMMAND_LIMIT" }]);
       assert.strictEqual(a.commandLog.lastSeq, before.last, "nothing consumed");
       assert.deepStrictEqual(g.lobby.rosterSnapshot(), before.roster, "A's flag (and everything else) unchanged");
       assert.strictEqual(g.lobby.seatOf(a.sessionId).ready, false);
       assert.strictEqual(g.lobby.seatOf(b.sessionId).ready, true);
-      const again = g.lobby.handleSetReady(a.sessionId, { seq: 4, ready: true, rosterVersion: 2 });
+      const again = g.lobby.handleSetReady(a.sessionId, { seq: 4, ready: true, rosterVersion: 2 }, 0);
       assert.strictEqual(again.kind, "limit", "no cached result for seq 4");
       assert.notStrictEqual(resultOf(again), resultOf(out));
     });
@@ -814,7 +828,7 @@ describe("rooms/lobby: pure lobby state machine", () => {
       const { g, a, b } = atLimit();
       const bEntry = g.registry.snapshot().find((e) => e.guestId === b.guestId);
       g.scheduler.advance(200);
-      assert.strictEqual(g.lobby.handleSetReady(a.sessionId, { seq: 4, ready: true, rosterVersion: 2 }).kind, "limit");
+      assert.strictEqual(g.lobby.handleSetReady(a.sessionId, { seq: 4, ready: true, rosterVersion: 2 }, 0).kind, "limit");
       const r = g.leave(a.sessionId); // the room's Q-6a removal path
       assert.ok(r !== null);
       assert.strictEqual(r.removed.sessionId, a.sessionId);
@@ -839,11 +853,11 @@ describe("rooms/lobby: pure lobby state machine", () => {
 
     it("L-11: repeated handling is idempotent — a further over-limit message and A's later onLeave/onDrop remove nobody, keep rosterVersion and B's reservation", () => {
       const { g, a, b } = atLimit();
-      g.lobby.handleSetReady(a.sessionId, { seq: 4, ready: true, rosterVersion: 2 });
+      g.lobby.handleSetReady(a.sessionId, { seq: 4, ready: true, rosterVersion: 2 }, 0);
       g.leave(a.sessionId);
       const version = g.lobby.rosterVersion;
       const bEntry = g.registry.snapshot();
-      assert.deepStrictEqual(g.lobby.handleSetReady(a.sessionId, { seq: 5, ready: true, rosterVersion: version }), { kind: "unseated" });
+      assert.deepStrictEqual(g.lobby.handleSetReady(a.sessionId, { seq: 5, ready: true, rosterVersion: version }, 0), { kind: "unseated" });
       assert.strictEqual(g.leave(a.sessionId), null, "onDrop");
       assert.strictEqual(g.leave(a.sessionId), null, "onLeave");
       assert.strictEqual(g.lobby.rosterVersion, version);
@@ -884,7 +898,7 @@ describe("rooms/lobby: pure lobby state machine", () => {
       assert.ok(r !== null);
       assert.deepStrictEqual(r.removed.map((s) => s.sessionId), [a.sessionId, b.sessionId]);
       assert.strictEqual(r.finalEventSeq, 7);
-      assert.deepStrictEqual(r.timers, { waitingTtl: "stop", readyTimeout: "stop" });
+      assert.deepStrictEqual(r.timers, STOP_ALL);
       assert.strictEqual(g.lobby.phase, "Aborted");
       assert.strictEqual(g.lobby.abort(), null);
       assert.strictEqual(g.lobby.seatOf(a.sessionId), undefined);
@@ -907,13 +921,266 @@ describe("rooms/lobby: pure lobby state machine", () => {
       const r2 = g.ready(a.sessionId, false); // MATCH_ALREADY_STARTED (seq 2)
       const r3 = g.ready(a.sessionId, false); // seq 3 = cap
       assert.strictEqual(resultOf(r3).code, "MATCH_ALREADY_STARTED");
-      const limit = g.lobby.handleSetReady(a.sessionId, { seq: 4, ready: true, rosterVersion: 2 });
+      const limit = g.lobby.handleSetReady(a.sessionId, { seq: 4, ready: true, rosterVersion: 2 }, 0);
       assert.deepStrictEqual([limit.kind, resultOf(limit)], ["limit", { seq: 4, ok: false, code: "COMMAND_LIMIT" }]);
       assert.strictEqual(a.commandLog.lastSeq, 3);
-      assert.strictEqual(resultOf(g.lobby.handleSetReady(a.sessionId, { seq: 2, ready: false, rosterVersion: 2 })), resultOf(r2));
+      assert.strictEqual(resultOf(g.lobby.handleSetReady(a.sessionId, { seq: 2, ready: false, rosterVersion: 2 }, 0)), resultOf(r2));
       const aborted = g.lobby.abort();
       assert.strictEqual(aborted.removed.length, 2, "every seat gets match_finished");
       assert.strictEqual(g.lobby.phase, "Aborted");
+    });
+  });
+
+  // =========================================================================
+  // M2.4 Stage 1: inactivity, Finished, linger, limiter
+  // =========================================================================
+
+  describe("M2.4 constants", () => {
+    it("production values and defaults (decisions A, E, G, AM-5, AM-6)", () => {
+      assert.strictEqual(INACTIVITY_ABORT_MS, 600000);
+      assert.strictEqual(FINISHED_LINGER_MS, 30000);
+      assert.strictEqual(COMMAND_BURST, 5);
+      assert.strictEqual(COMMANDS_PER_SECOND, 5);
+      assert.strictEqual(RESYNC_MIN_INTERVAL_MS, 2000);
+      assert.strictEqual(DEFAULT_ROOM_TIMINGS.inactivityAbortMs, 600000);
+      assert.strictEqual(DEFAULT_ROOM_TIMINGS.finishedLingerMs, 30000);
+      assert.strictEqual(DEFAULT_ROOM_LIMITS.commandBurst, 5);
+      assert.strictEqual(DEFAULT_ROOM_LIMITS.commandsPerSecond, 5);
+      assert.strictEqual(DEFAULT_ROOM_LIMITS.resyncIntervalMs, 2000);
+    });
+  });
+
+  describe("M2.4 inactivity and linger timers", () => {
+    const INACT = 500;
+    const LINGER = 300;
+
+    /** Glue-like harness with all four timers wired to the lobby. */
+    function wired() {
+      const scheduler = new FakeScheduler();
+      const lobby = new Lobby();
+      const log: string[] = [];
+      const timers: LobbyTimers = new LobbyTimers(scheduler, { inactivity: INACT, linger: LINGER }, {
+        inactivity: () => { log.push(`inactivity@${scheduler.now}`); },
+        linger: () => { log.push(`linger@${scheduler.now}`); },
+      });
+      lobby.open();
+      const a = newSeat("a"), b = newSeat("b");
+      lobby.addSeat(a); lobby.addSeat(b);
+      for (const s of lobby.seats) forceReady(s);
+      timers.apply(lobby.beginStart().timers);
+      return { scheduler, lobby, log, timers, a, b };
+    }
+
+    it("inactivity starts at completeStart and fires at start + duration", () => {
+      const { scheduler, lobby, log, timers } = wired();
+      assert.strictEqual(lobby.inactivityRunning, false);
+      timers.apply(lobby.completeStart(7).timers);
+      assert.strictEqual(lobby.inactivityRunning, true);
+      assert.strictEqual(timers.isScheduled("inactivity"), true);
+      scheduler.advance(INACT - 1);
+      assert.deepStrictEqual(log, []);
+      scheduler.advance(1);
+      assert.deepStrictEqual(log, [`inactivity@${INACT}`]);
+    });
+
+    it("inactivity stops on finishMatch, abort and close", () => {
+      for (const how of ["finish", "abort", "close"] as const) {
+        const { scheduler, lobby, log, timers } = wired();
+        timers.apply(lobby.completeStart(7).timers);
+        scheduler.advance(100);
+        const plan = how === "finish" ? lobby.finishMatch().timers : how === "abort" ? lobby.abort().timers : lobby.close().timers;
+        assert.strictEqual(plan.inactivity, "stop", how);
+        timers.apply(plan);
+        assert.strictEqual(lobby.inactivityRunning, false, how);
+        assert.strictEqual(timers.isScheduled("inactivity"), false, how);
+        scheduler.advance(INACT * 2);
+        assert.ok(!log.some((l) => l.startsWith("inactivity")), how);
+      }
+    });
+
+    it("linger starts on finishMatch and stops on expireLinger and close", () => {
+      const f = wired();
+      f.timers.apply(f.lobby.completeStart(7).timers);
+      const fin = f.lobby.finishMatch();
+      assert.deepStrictEqual(fin.timers, { waitingTtl: "keep", readyTimeout: "keep", inactivity: "stop", linger: "start" });
+      f.timers.apply(fin.timers);
+      assert.strictEqual(f.lobby.lingerRunning, true);
+      f.scheduler.advance(LINGER);
+      assert.deepStrictEqual(f.log, [`linger@${LINGER}`]);
+      const exp = f.lobby.expireLinger();
+      assert.deepStrictEqual(exp.timers, STOP_ALL);
+      assert.strictEqual(f.lobby.lingerRunning, false);
+
+      const c = wired();
+      c.timers.apply(c.lobby.completeStart(7).timers);
+      c.timers.apply(c.lobby.finishMatch().timers);
+      c.timers.apply(c.lobby.close().timers);
+      assert.strictEqual(c.lobby.lingerRunning, false);
+      c.scheduler.advance(LINGER * 3);
+      assert.ok(!c.log.some((l) => l.startsWith("linger")));
+    });
+
+    it("LobbyTimers still ignores timers without a handler or duration", () => {
+      const scheduler = new FakeScheduler();
+      const timers = new LobbyTimers(scheduler, { waitingTtl: TTL }, { waitingTtl: () => undefined });
+      timers.apply({ waitingTtl: "keep", readyTimeout: "keep", inactivity: "start", linger: "start" });
+      assert.strictEqual(scheduler.pending, 0);
+    });
+  });
+
+  describe("M2.4 assignEvents, finishMatch, expireLinger, leaveFinished", () => {
+    function inProgress() {
+      const lobby = new Lobby();
+      lobby.open();
+      const a = newSeat("a"), b = newSeat("b");
+      lobby.addSeat(a); lobby.addSeat(b);
+      for (const s of lobby.seats) forceReady(s);
+      lobby.beginStart();
+      lobby.completeStart(7);
+      return { lobby, a, b };
+    }
+
+    it("assignEvents continues after the start batch; count 0 gives toSeq = fromSeq - 1", () => {
+      const { lobby } = inProgress();
+      assert.deepStrictEqual(lobby.assignEvents(3), { fromSeq: 8, toSeq: 10 });
+      assert.deepStrictEqual(lobby.assignEvents(0), { fromSeq: 11, toSeq: 10 });
+      assert.deepStrictEqual(lobby.assignEvents(1), { fromSeq: 11, toSeq: 11 });
+      assert.strictEqual(lobby.lastEventSeq, 11);
+    });
+
+    it("assignEvents is InProgress-only and rejects an invalid count", () => {
+      const waiting = new Lobby();
+      waiting.open();
+      assert.throws(() => waiting.assignEvents(1), LobbyStateError);
+      const { lobby } = inProgress();
+      for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        assert.throws(() => lobby.assignEvents(bad), RangeError, String(bad));
+      }
+      assert.strictEqual(lobby.lastEventSeq, 7);
+      lobby.finishMatch();
+      assert.throws(() => lobby.assignEvents(1), LobbyStateError);
+    });
+
+    it("finishMatch is exactly once, retains the seats and sets Finished", () => {
+      const { lobby, a, b } = inProgress();
+      lobby.assignEvents(2);
+      const r = lobby.finishMatch();
+      assert.ok(r !== null);
+      assert.strictEqual(lobby.phase, "Finished");
+      assert.strictEqual(r.finalEventSeq, 9);
+      assert.deepStrictEqual(r.seats.map((s) => s.sessionId), [a.sessionId, b.sessionId]);
+      assert.strictEqual(lobby.size, 2);
+      assert.ok(lobby.seatOf(a.sessionId) !== undefined);
+      assert.strictEqual(lobby.finishMatch(), null);
+      assert.strictEqual(lobby.joinRefusal(), "NOT_WAITING");
+    });
+
+    it("finishMatch is null outside InProgress, including after abort; abort is null in Finished (stale expiries)", () => {
+      assert.strictEqual(new Lobby().finishMatch(), null);
+      const x = inProgress();
+      assert.ok(x.lobby.abort() !== null);
+      assert.strictEqual(x.lobby.finishMatch(), null);
+      const y = inProgress();
+      assert.ok(y.lobby.finishMatch() !== null);
+      assert.strictEqual(y.lobby.abort(), null);
+      assert.strictEqual(y.lobby.phase, "Finished");
+      assert.strictEqual(y.lobby.size, 2);
+    });
+
+    it("expireLinger: null unless Finished; closes, removes every seat, stops all timers; once only", () => {
+      const w = inProgress();
+      assert.strictEqual(w.lobby.expireLinger(), null);
+      assert.strictEqual(w.lobby.phase, "InProgress");
+      w.lobby.finishMatch();
+      const r = w.lobby.expireLinger();
+      assert.ok(r !== null);
+      assert.deepStrictEqual(r.removed.map((s) => s.sessionId), [w.a.sessionId, w.b.sessionId]);
+      assert.deepStrictEqual(r.timers, STOP_ALL);
+      assert.strictEqual(w.lobby.phase, "Closed");
+      assert.strictEqual(w.lobby.size, 0);
+      assert.strictEqual(w.lobby.expireLinger(), null);
+    });
+
+    it("leaveFinished removes just that seat: no rosterVersion change, no Ready reset, exactly once", () => {
+      const { lobby, a, b } = inProgress();
+      lobby.finishMatch();
+      const version = lobby.rosterVersion;
+      const r = lobby.leaveFinished(a.sessionId);
+      assert.ok(r !== null);
+      assert.strictEqual(r.removed.sessionId, a.sessionId);
+      assert.deepStrictEqual(r.remaining.map((s) => s.sessionId), [b.sessionId]);
+      assert.strictEqual(lobby.rosterVersion, version);
+      assert.strictEqual(lobby.seatOf(b.sessionId).ready, true, "no Ready reset");
+      assert.strictEqual(lobby.phase, "Finished");
+      assert.strictEqual(lobby.leaveFinished(a.sessionId), null);
+      assert.strictEqual(lobby.leaveFinished("nobody"), null);
+      const last = lobby.leaveFinished(b.sessionId);
+      assert.deepStrictEqual(last.remaining, []);
+      assert.strictEqual(lobby.phase, "Finished");
+    });
+
+    it("leaveFinished is null outside Finished", () => {
+      const { lobby, a } = inProgress();
+      assert.strictEqual(lobby.leaveFinished(a.sessionId), null);
+      assert.strictEqual(lobby.size, 2);
+      lobby.abort();
+      assert.strictEqual(lobby.leaveFinished(a.sessionId), null);
+      const waiting = new Lobby();
+      waiting.open();
+      const s = newSeat();
+      waiting.addSeat(s);
+      assert.strictEqual(waiting.leaveFinished(s.sessionId), null);
+      assert.strictEqual(waiting.size, 1);
+    });
+  });
+
+  describe("M2.4 set_ready command limiter (AM-5)", () => {
+    function limited(allow: () => boolean, calls: number[] = []) {
+      const lobby = new Lobby();
+      lobby.open();
+      const input: NewSeat = { ...newSeat("l"), commandLimiter: { tryTake: (t) => { calls.push(t); return allow(); } } };
+      lobby.addSeat(input);
+      return { lobby, input, calls };
+    }
+
+    it("a refused take returns a frozen, uncached RATE_LIMITED and consumes nothing", () => {
+      let ok = false;
+      const { lobby, input } = limited(() => ok);
+      const msg = { seq: 1, ready: true, rosterVersion: lobby.rosterVersion };
+      const out = lobby.handleSetReady(input.sessionId, msg, 42);
+      assert.strictEqual(out.kind, "limited");
+      assert.deepStrictEqual(resultOf(out), { seq: 1, ok: false, code: "RATE_LIMITED" });
+      assert.ok(Object.isFrozen(resultOf(out)));
+      assert.strictEqual(input.commandLog.lastSeq, 0);
+      assert.strictEqual(lobby.seatOf(input.sessionId).ready, false);
+      // Not cached: the same seq, once the limiter allows, is processed normally.
+      ok = true;
+      const retry = lobby.handleSetReady(input.sessionId, msg, 43);
+      assert.strictEqual(retry.kind, "accepted");
+      assert.deepStrictEqual(resultOf(retry), { seq: 1, ok: true });
+      assert.strictEqual(input.commandLog.lastSeq, 1);
+      assert.strictEqual(lobby.seatOf(input.sessionId).ready, true);
+    });
+
+    it("the limiter is consulted before the gate (a replay and a gap also consume a token) and receives nowMs", () => {
+      const calls: number[] = [];
+      let ok = true;
+      const { lobby, input } = limited(() => ok, calls);
+      lobby.handleSetReady(input.sessionId, { seq: 1, ready: true, rosterVersion: 1 }, 10);
+      ok = false;
+      const out = lobby.handleSetReady(input.sessionId, { seq: 1, ready: true, rosterVersion: 1 }, 11);
+      assert.strictEqual(out.kind, "limited", "a would-be replay is limited first");
+      const gap = lobby.handleSetReady(input.sessionId, { seq: 9, ready: true, rosterVersion: 1 }, 12);
+      assert.strictEqual(gap.kind, "limited", "a would-be gap is limited first");
+      assert.deepStrictEqual(calls, [10, 11, 12]);
+      assert.strictEqual(input.commandLog.lastSeq, 1);
+    });
+
+    it("an unseated sender is ignored without consulting any limiter", () => {
+      const calls: number[] = [];
+      const { lobby } = limited(() => true, calls);
+      assert.deepStrictEqual(lobby.handleSetReady("nobody", { seq: 1, ready: true, rosterVersion: 1 }, 5), { kind: "unseated" });
+      assert.deepStrictEqual(calls, []);
     });
   });
 });

@@ -2,14 +2,15 @@
 
 The authoritative multiplayer server for **Zellige**, a two-player Moroccan card game (Ronda) built in Unity for Android. It runs on [Colyseus](https://docs.colyseus.io/) 0.18 (Node.js, TypeScript).
 
-What the server does today (milestone M2.3):
+What the server does today (milestone M2.4):
 
 - **Guest identity** over HTTP: `POST /api/v1/guest`, `/api/v1/guest/refresh`, `/api/v1/session` (single-use join tokens).
 - **Automatic 1v1 matchmaking** into the room `ronda_1v1`: the oldest waiting public room with a free seat, or a new one.
 - **Lobby and Ready system**: seats, roster versioning, Ready timeout, public waiting timeout, synchronous match start with per-player snapshots.
+- **Server-authoritative gameplay** (M2.4): `play_card`, `announce` and `resync` with per-seat sequencing and cached results, per-player event projection and `turn_options`, a per-seat command rate limiter, final scoring from the engine, and a 30-second `Finished` linger. A temporary 10-minute inactivity abort bounds idle matches.
 - **Public error sanitisation**: clients only ever see fixed numeric codes and names.
 
-Gameplay commands (M2.4), reconnection (M2.5) and private rooms (M2.6) are not implemented yet. The client-facing protocol is documented in [`docs/contracts/Unity_Client_Contract.md`](docs/contracts/Unity_Client_Contract.md).
+Reconnection (M2.5), private rooms (M2.6), turn timers (M2.7), operational hardening (M2.8) and deployment (M2.9) are not implemented yet; until M2.5 any departure during a match aborts it. The client-facing protocol is documented in [`docs/contracts/Unity_Client_Contract.md`](docs/contracts/Unity_Client_Contract.md).
 
 ## Requirements
 
@@ -75,7 +76,7 @@ The intended future endpoints are `https://ronda.tahableu.me` and `wss://ronda.t
 - `src/protocol/`, `src/projection/`, `src/commands/`, `src/rng/` — protocol, per-player projection, command log, CSPRNG (M2.1).
 - `src/identity/` — guest identity and authentication (M2.2).
 - `src/server/` — composition root, boot guard, drain state, guest registry, public error sanitisation, diagnostics (M2.3).
-- `src/rooms/` — `RondaRoom`, the lobby state machine, the public Schema (M2.3).
+- `src/rooms/` — `RondaRoom`, the lobby state machine, the gameplay core, per-seat limiters, the public Schema (M2.3, M2.4).
 - `src/app.config.ts`, `src/index.ts` — server wiring and entry point.
 - `test/` — mocha suites (`test/integration/` boots real servers; `test/contract/` is the contract-drift test).
 - `loadtest/` — the Colyseus starter load-test example; **known-stale** (it targets the removed demo room) until load testing is scheduled.
@@ -86,7 +87,7 @@ Project documentation lives in this repository:
 
 - [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md) - start here: project status, rules, environments and commands
 - [Architecture](docs/architecture/) - M2-A multiplayer architecture (frozen revision 7)
-- [Decision records](docs/decisions/) - M2.2 Decision Contract (frozen revision 5), M2.3 Decision Record
-- [Implementation plans](docs/planning/) - M2.3 implementation plan (revision 4, owner-approved)
+- [Decision records](docs/decisions/) - M2.2 Decision Contract (frozen revision 5), M2.3 and M2.4 Decision Records
+- [Implementation plans](docs/planning/) - M2.3 implementation plan (revision 4) and M2.4 implementation plan (revision 1), owner-approved
 - [Reports](docs/reports/) - readiness assessments and implementation reports
 - [Client contracts](docs/contracts/) - Unity Client Contract (Markdown and machine-readable JSON)

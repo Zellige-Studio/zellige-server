@@ -12,7 +12,7 @@
  * No logging and no environment access of its own: the environment and secret-file reader are
  * injected, so tests never touch the real environment or disk.
  */
-import type { RandomSource } from "../game/index.js";
+import type { RandomSource, StartMatchOptions } from "../game/index.js";
 import type { MatchmakingAuthenticator } from "../identity/matchmakingAuth.js";
 import { CryptoRandomSource } from "../rng/cryptoRandomSource.js";
 import { loadIdentityConfig, type IdentityEnv, type ReadSecretFile } from "../identity/config.js";
@@ -60,15 +60,33 @@ export interface GuestRegistryLike {
   snapshot(): readonly GuestReservation[];
 }
 
-/** Room timers (decisions 3a, 4). Production values come from `src/rooms/roomConfig.ts`. */
+/**
+ * Room timers (M2.3 decisions 3a, 4; M2.4 decisions A, E). Production values come from
+ * `src/rooms/roomConfig.ts`. The M2.4 fields are optional in the type so that M2.3 callers stay
+ * valid; `createServerServices` always fills them and the room falls back to `roomConfig`.
+ */
 export interface RoomTimings {
   readonly waitingTtlMs: number;
   readonly readyTimeoutMs: number;
+  /** Decision A (TEMPORARY, pending M2.7): inactivity abort. Production 600 000 ms. */
+  readonly inactivityAbortMs?: number;
+  /** Decision E: `Finished` room linger. Production 30 000 ms. */
+  readonly finishedLingerMs?: number;
 }
 
-/** Room limits (Q-6). Production value: `MAX_COMMANDS_PER_SEAT = 2000`. */
+/**
+ * Room limits (Q-6; M2.4 decision G, AM-5, AM-6). Production: `MAX_COMMANDS_PER_SEAT = 2000`,
+ * 5 commands per second with a burst of 5, one answered `resync` per 2 s. M2.4 fields are optional
+ * for the same reason as in {@link RoomTimings}.
+ */
 export interface RoomLimits {
   readonly maxCommandsPerSeat: number;
+  /** Per-seat command bucket capacity (tokens). */
+  readonly commandBurst?: number;
+  /** Per-seat command bucket refill (tokens per second). */
+  readonly commandsPerSecond?: number;
+  /** Minimum interval between two answered `resync` messages of one seat. */
+  readonly resyncIntervalMs?: number;
 }
 
 /** Everything `createRondaRoom(deps)` needs (plan §1.2, §1.3). Overrides are for tests only. */
@@ -81,6 +99,19 @@ export interface RoomDeps {
   readonly limits: RoomLimits;
   /** `() => new CryptoRandomSource()` in production; tests may inject `DotNetRandom(seed)`. */
   readonly rngFactory: () => RandomSource;
+  /**
+   * Monotonic milliseconds for the per-seat limiters (M2.4 decision G): `performance.now()` in
+   * production, a controllable function in tests. Optional in the type; the room falls back to
+   * `performance.now()`. (Colyseus's `clock.currentTime` only advances on a tick and `clock.now`
+   * is `Date.now` in Node, so neither is used.)
+   */
+  readonly now?: () => number;
+  /**
+   * TEST-ONLY seam (AM-8): fixed first dealer / first deck order for scripted matches. **Absent in
+   * the production composition** (the key is not even present); only `ServerServicesInput.matchStart`
+   * can set it, and `src/index.ts` never passes it.
+   */
+  readonly matchStart?: () => StartMatchOptions;
 }
 
 export interface ServerServicesInput {
@@ -89,10 +120,26 @@ export interface ServerServicesInput {
   readonly clock: Clock;
   /** Test-only overrides. Production passes none of these. */
   readonly diagnosticSink?: DiagnosticSink;
-  readonly timings?: RoomTimings;
-  readonly limits?: RoomLimits;
+  /** Overrides are merged over the production defaults; an `undefined` entry keeps the default. */
+  readonly timings?: Partial<RoomTimings>;
+  readonly limits?: Partial<RoomLimits>;
   readonly rngFactory?: () => RandomSource;
   readonly identityRateRules?: typeof RATE_LIMITS;
+  /** Test-only monotonic time source for the limiters (default `performance.now()`). */
+  readonly now?: () => number;
+  /** Test-only scripted-match seam (AM-8). Never passed by `src/index.ts`. */
+  readonly matchStart?: () => StartMatchOptions;
+}
+
+/** `defaults` overridden by every entry of `overrides` that is not `undefined`; the result is frozen. */
+function mergeDefined<T extends object>(defaults: T, overrides: Partial<T> | undefined): Readonly<T> {
+  const merged: Record<string, unknown> = { ...(defaults as Record<string, unknown>) };
+  if (overrides !== undefined) {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value !== undefined) merged[key] = value;
+    }
+  }
+  return Object.freeze(merged) as Readonly<T>;
 }
 
 export interface ServerServices {
@@ -125,9 +172,12 @@ export function createServerServices(input: ServerServicesInput): ServerServices
     authenticate,
     registry,
     drain,
-    timings: input.timings ?? DEFAULT_ROOM_TIMINGS,
-    limits: input.limits ?? DEFAULT_ROOM_LIMITS,
+    timings: mergeDefined(DEFAULT_ROOM_TIMINGS, input.timings),
+    limits: mergeDefined(DEFAULT_ROOM_LIMITS, input.limits),
     rngFactory: input.rngFactory ?? (() => new CryptoRandomSource()),
+    now: input.now ?? (() => performance.now()),
+    // AM-8: the key exists only when a test supplies it, never in the production composition.
+    ...(input.matchStart === undefined ? {} : { matchStart: input.matchStart }),
   });
   return Object.freeze({
     guestTokens,

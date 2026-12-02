@@ -1,12 +1,14 @@
 {
-  "contractVersion": "1.0.0",
-  "milestone": "M2.3",
-  "status": "M2.3 server contract. Items marked live:false are future milestones; items marked provisional:true may change in the named milestone.",
+  "contractVersion": "1.1.0",
+  "milestone": "M2.4",
+  "status": "M2.4 server contract. Items marked live:false are future milestones; items marked provisional:true or temporary:true may change in the named milestone.",
   "sources": [
     "docs/architecture/M2-A_Multiplayer_Architecture.md (frozen r7)",
     "docs/decisions/M2.2_Decision_Contract.md (frozen r5)",
     "docs/decisions/M2.3_Decision_Record.md (r7)",
-    "docs/planning/M2.3_Implementation_Plan.md (r4)"
+    "docs/decisions/M2.4_Decision_Record.md (r2)",
+    "docs/planning/M2.3_Implementation_Plan.md (r4)",
+    "docs/planning/M2.4_Implementation_Plan.md (r1)"
   ],
   "protocolVersion": 1,
   "rulesetVersion": 1,
@@ -364,7 +366,8 @@
     "seatCount": 2,
     "visiblePhases": [
       "Waiting",
-      "InProgress"
+      "InProgress",
+      "Finished"
     ],
     "waitingTtlSeconds": 120,
     "readyTimeoutSeconds": 60,
@@ -386,7 +389,7 @@
       },
       "note": "seats lists occupied seats only, ordered by seat."
     },
-    "milestone": "M2.3",
+    "milestone": "M2.4",
     "live": true,
     "commandLimit": {
       "maxCommandsPerSeat": 2000,
@@ -398,9 +401,48 @@
         "Q-6a"
       ],
       "milestone": "M2.3",
+      "live": true,
+      "inFinished": "No abort: once the match is Finished a command at the cap only receives COMMAND_LIMIT."
+    },
+    "failedStart": "If the match start fails internally, every client is closed with 4000 without match_finished; the room ends.",
+    "inactivityAbort": {
+      "seconds": 600,
+      "temporary": true,
+      "pendingMilestone": "M2.7",
+      "rule": "Measured from the moment the match enters InProgress and from the last gameplay command successfully applied by the engine. Rejected commands, set_ready, resync, replays, RATE_LIMITED and network activity do not count. On expiry both seats receive match_finished {abandoned, -1} and are closed with 4000.",
+      "milestone": "M2.4",
       "live": true
     },
-    "failedStart": "If the match start fails internally, every client is closed with 4000 without match_finished; the room ends."
+    "finishedLingerSeconds": 30,
+    "finishedLinger": "After match_finished {normal} the room stays for 30 seconds: resync keeps answering, commands get MATCH_NOT_ACTIVE, nobody can join, a departure does not abort. Then every remaining client is closed with 4000.",
+    "commandRate": {
+      "perSecond": 5,
+      "burst": 5,
+      "scope": "every sequenced command per seat (set_ready, play_card, announce)",
+      "resultCode": "RATE_LIMITED"
+    },
+    "resyncIntervalSeconds": 2,
+    "messageOrder": {
+      "start": [
+        "match_snapshot",
+        "match_events"
+      ],
+      "play": [
+        "command_result",
+        "match_events",
+        "turn_options"
+      ],
+      "announce": [
+        "command_result",
+        "turn_options"
+      ],
+      "matchEnd": [
+        "command_result",
+        "match_events",
+        "match_finished"
+      ]
+    },
+    "messageOrderNote": "Per recipient. command_result goes to the sender only; match_events and turn_options go to each seat (projected per seat); the batch that contains matchEnded is followed by match_finished instead of turn_options."
   },
   "clientMessages": [
     {
@@ -411,7 +453,8 @@
         "rosterVersion"
       ],
       "milestone": "M2.3",
-      "live": true
+      "live": true,
+      "note": "Since M2.4 also subject to the per-seat command rate limiter (RATE_LIMITED)."
     },
     {
       "type": "play_card",
@@ -420,7 +463,8 @@
         "cardId"
       ],
       "milestone": "M2.4",
-      "live": false
+      "live": true,
+      "note": "Sequenced command. Only the seat on turn may play; cardId 0..39. Answered by command_result, then match_events and turn_options."
     },
     {
       "type": "announce",
@@ -429,7 +473,8 @@
         "rank"
       ],
       "milestone": "M2.4",
-      "live": false
+      "live": true,
+      "note": "Sequenced command. Allowed for either seat while the announce window is open (turn not required). The sealed result goes to the announcer only."
     },
     {
       "type": "resync",
@@ -437,8 +482,8 @@
         "lastEventSeq"
       ],
       "milestone": "M2.4",
-      "live": false,
-      "note": "Must not be sent in M2.3: an unregistered message type closes the connection with 4002."
+      "live": true,
+      "note": "Not sequenced (no seq, no command_result). Ignored without any reply in Waiting. In InProgress and Finished the sender gets a full match_snapshot; lastEventSeq is advisory and never used. At most one answered resync per 2 seconds per seat; extra ones are ignored silently."
     }
   ],
   "serverMessages": [
@@ -483,13 +528,11 @@
         "ok",
         "code",
         "expectedSeq",
+        "sealed",
         "roster"
       ],
       "milestone": "M2.3",
       "live": true,
-      "futureKeys": [
-        "sealed"
-      ],
       "rosterKeys": [
         "rosterVersion",
         "seats"
@@ -499,7 +542,12 @@
         "displayName",
         "connected",
         "ready"
-      ]
+      ],
+      "sealedKeys": [
+        "rank",
+        "kind"
+      ],
+      "sealedNote": "sealed ({rank, kind: ronda|tringla}) is present only on a successful announce and only in the announcer's result."
     },
     {
       "type": "match_snapshot",
@@ -523,13 +571,12 @@
         "seats",
         "legalCardIds",
         "announceableRanks",
-        "capturePreviews"
+        "capturePreviews",
+        "result"
       ],
       "milestone": "M2.3",
       "live": true,
-      "futureKeys": [
-        "result"
-      ]
+      "note": "Sent at the match start and in answer to resync. result is present only once the match has ended (phase Finished)."
     },
     {
       "type": "match_events",
@@ -550,12 +597,13 @@
         "finalEventSeq"
       ],
       "reasonsLive": [
+        "normal",
         "abandoned"
       ],
       "milestone": "M2.3",
       "live": true,
       "provisional": true,
-      "provisionalNote": "In M2.3 every departure after the start and the post-start command limit abort the match (reason abandoned, winnerSeat -1). Replaced in M2.5."
+      "provisionalNote": "reason normal is final. reason abandoned (winnerSeat -1) is provisional: any departure, malformed message or command limit after the start, an engine fault, and the TEMPORARY inactivity abort all produce it until M2.5/M2.7 replace them."
     },
     {
       "type": "matchmaking_timeout",
@@ -572,7 +620,14 @@
     {
       "type": "turn_options",
       "milestone": "M2.4",
-      "live": false
+      "live": true,
+      "keys": [
+        "eventSeq",
+        "legalCardIds",
+        "announceableRanks",
+        "capturePreviews"
+      ],
+      "note": "Private to the receiving seat. After every applied play both seats get one, except after the batch that contains matchEnded. After a successful announce only the announcer gets one (eventSeq unchanged). Not sent with the match-start batch: the snapshot already carries the same three choice fields. capturePreviews has one key per legal card (String(cardId))."
     },
     {
       "type": "server_notice",
@@ -582,6 +637,11 @@
   ],
   "commandResultCodes": {
     "cached": [
+      "NOT_YOUR_TURN",
+      "CARD_NOT_IN_HAND",
+      "ILLEGAL_CARD",
+      "ANNOUNCE_NOT_ALLOWED",
+      "MATCH_NOT_ACTIVE",
       "MATCH_ALREADY_STARTED",
       "ROSTER_CHANGED",
       "INTERNAL_ERROR"
@@ -589,21 +649,18 @@
     "uncached": [
       "SEQ_GAP",
       "SEQ_CONFLICT",
+      "RATE_LIMITED",
       "COMMAND_LIMIT"
     ],
-    "futureM2_4": [
-      "NOT_YOUR_TURN",
-      "CARD_NOT_IN_HAND",
-      "ILLEGAL_CARD",
-      "ANNOUNCE_NOT_ALLOWED",
-      "MATCH_NOT_ACTIVE"
+    "milestone": "M2.4",
+    "live": true,
+    "definedButNotSent": [
+      "NOT_WAITING"
     ],
-    "definedButNotSentInM2_3": [
-      "NOT_WAITING",
-      "RATE_LIMITED"
-    ],
-    "milestone": "M2.3",
-    "live": true
+    "notes": {
+      "ILLEGAL_CARD": "Defined and implemented but unreachable under ruleset 1 (mustCapture is false).",
+      "RATE_LIMITED": "Not cached and the seq is not consumed: the client may retry the same seq later."
+    }
   },
   "projectedEventTypes": [
     "deckStarted",
@@ -643,7 +700,7 @@
   "closeCodes": [
     {
       "code": 4000,
-      "meaning": "Server-initiated removal: waiting-TTL expiry, Ready-timeout removal, match abort, command limit, failed match start",
+      "meaning": "Server-initiated removal: waiting-TTL expiry, Ready-timeout removal, match abort (departure, malformed message, command limit, engine fault, inactivity), end of the Finished linger, failed match start",
       "source": "Colyseus CloseCode.CONSENTED",
       "milestone": "M2.3",
       "live": true

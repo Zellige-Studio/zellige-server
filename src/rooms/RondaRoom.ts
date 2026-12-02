@@ -15,7 +15,7 @@
  * - **No `await`** in `onCreate`, `onJoin`, `onDrop`/`onLeave`, the `set_ready` handler (including
  *   the start) or timer callbacks: each runs in one synchronous block (M2-A §3.5, R-D1.5).
  * - **No reconnection hold is ever granted** (decision 2; M2.3 has no holds). No uncaught-exception hook.
- * - The only client message type is `set_ready`; no `resync` handler (Q-1).
+ * - Client messages: `set_ready`, `play_card`, `announce`, `resync` (M2.4); anything else is unhandled.
  * - No logging; no room-wide sends (every message goes to one seat's client).
  *
  * Test-observable members (runtime only, not part of the public type): `lobby` (phase,
@@ -25,25 +25,36 @@ import { Room, ServerError, type AuthContext, type Client } from "colyseus";
 import { CommandLog } from "../commands/commandLog.js";
 import { RondaGame, type Seat } from "../game/index.js";
 import { projectEvents } from "../projection/projectEvent.js";
-import { buildSnapshot } from "../projection/snapshot.js";
 import { AUTH_COLYSEUS_CODE, type AuthErrorName } from "../protocol/authErrors.js";
 import type {
+  AnnounceMessage,
   MatchEventsMessage,
   MatchFinishedMessage,
   MatchmakingTimeoutMessage,
+  PlayCardMessage,
   PresenceMessage,
+  ResyncMessage,
   SetReadyMessage,
-  SnapshotSeat,
   WelcomeMessage,
 } from "../protocol/dto.js";
 import { CLIENT_MESSAGE, SERVER_MESSAGE } from "../protocol/messages.js";
-import { SetReadySchema } from "../protocol/validation.js";
+import { AnnounceSchema, PlayCardSchema, ResyncSchema, SetReadySchema } from "../protocol/validation.js";
 import { PROTOCOL_VERSION, RULESET_V1, RULESET_VERSION } from "../protocol/version.js";
 import { matchmakingError } from "../identity/matchmakingAuth.js";
 import { ownDataValue } from "../identity/types.js";
 import type { RoomDeps } from "../server/composition.js";
+import { CommandRateLimiter, ResyncLimiter } from "./commandRateLimiter.js";
+import { Gameplay, type FinishedRecord } from "./gameplay.js";
 import { Lobby, LobbyTimers, type LobbySeat, type SeatRemoved, type TimerPlan } from "./lobby.js";
-import { SEAT_COUNT, SERVER_REMOVAL_CLOSE_CODE } from "./roomConfig.js";
+import {
+  COMMAND_BURST,
+  COMMANDS_PER_SECOND,
+  FINISHED_LINGER_MS,
+  INACTIVITY_ABORT_MS,
+  RESYNC_MIN_INTERVAL_MS,
+  SEAT_COUNT,
+  SERVER_REMOVAL_CLOSE_CODE,
+} from "./roomConfig.js";
 import { READY_TIMEOUT, type ReadyTimeoutMessage } from "./roomMessages.js";
 import { RondaRoomState, SeatState } from "./schema/RondaRoomState.js";
 
@@ -82,14 +93,21 @@ function toPublicError(e: unknown): ServerError {
  * Register it as `defineRoom(createRondaRoom(deps)).filterBy(["visibility"]).sortBy({ creationSeq: 1 })`.
  */
 export function createRondaRoom(deps: RoomDeps) {
+  /** Monotonic ms for the per-seat limiters (M2.4 decision G); evaluated once. */
+  const monotonicNow: () => number = deps.now ?? (() => performance.now());
   return class RondaRoom extends Room<{ state: RondaRoomState }> {
     /** Contract §5: the M2.2 authenticator; its `{guestId, displayName}` becomes `client.auth`. */
     static async onAuth(token: string, options: unknown, ctx: AuthContext): Promise<unknown> {
       return deps.authenticate(token, options, ctx);
     }
 
+    private now(): number {
+      return monotonicNow();
+    }
+
     private lobby: Lobby;
     private timers: LobbyTimers;
+    private gameplay: Gameplay;
     /** The engine, created at the start (decision 1); `null` before. */
     private game: RondaGame | null = null;
 
@@ -116,10 +134,22 @@ export function createRondaRoom(deps: RoomDeps) {
         this.state = state;
 
         this.lobby = new Lobby({ seatCount: SEAT_COUNT });
+        this.gameplay = new Gameplay({ lobby: this.lobby, rules: RULESET_V1 });
         this.timers = new LobbyTimers(
           this.clock,
-          { waitingTtl: deps.timings.waitingTtlMs, readyTimeout: deps.timings.readyTimeoutMs },
-          { waitingTtl: () => this.onWaitingTtlExpired(), readyTimeout: () => this.onReadyTimeoutExpired() },
+          {
+            waitingTtl: deps.timings.waitingTtlMs,
+            readyTimeout: deps.timings.readyTimeoutMs,
+            // TEMPORARY (decision A, pending M2.7): inactivity abort of an InProgress match.
+            inactivity: deps.timings.inactivityAbortMs ?? INACTIVITY_ABORT_MS,
+            linger: deps.timings.finishedLingerMs ?? FINISHED_LINGER_MS,
+          },
+          {
+            waitingTtl: () => this.onWaitingTtlExpired(),
+            readyTimeout: () => this.onReadyTimeoutExpired(),
+            inactivity: () => this.onInactivityExpired(), // TEMPORARY, pending M2.7 (decision A)
+            linger: () => this.onLingerExpired(),
+          },
         );
         // Decision 3a: the waiting TTL runs from creation.
         this.timers.apply(this.lobby.open());
@@ -127,6 +157,9 @@ export function createRondaRoom(deps: RoomDeps) {
         // The only client message type in M2.3 (Q-1: no `resync`). An invalid payload is refused
         // by Colyseus with close code 4002 (M2-A §8.4): a leave before the start, an abort after.
         this.onMessage(CLIENT_MESSAGE.SET_READY, SetReadySchema, (client, message) => this.onSetReady(client, message));
+        this.onMessage(CLIENT_MESSAGE.PLAY_CARD, PlayCardSchema, (client, message) => this.onPlayCard(client, message));
+        this.onMessage(CLIENT_MESSAGE.ANNOUNCE, AnnounceSchema, (client, message) => this.onAnnounce(client, message));
+        this.onMessage(CLIENT_MESSAGE.RESYNC, ResyncSchema, (client, message) => this.onResync(client, message));
       } catch (e) {
         throw toPublicError(e);
       }
@@ -160,6 +193,11 @@ export function createRondaRoom(deps: RoomDeps) {
           reservationId: reserved.reservationId,
           displayName: identity.displayName,
           commandLog: new CommandLog({ maxCommands: deps.limits.maxCommandsPerSeat }),
+          commandLimiter: new CommandRateLimiter({
+            burst: deps.limits.commandBurst ?? COMMAND_BURST,
+            perSecond: deps.limits.commandsPerSecond ?? COMMANDS_PER_SECOND,
+          }),
+          resyncLimiter: new ResyncLimiter({ intervalMs: deps.limits.resyncIntervalMs ?? RESYNC_MIN_INTERVAL_MS }),
         });
         seated = true;
 
@@ -236,9 +274,10 @@ export function createRondaRoom(deps: RoomDeps) {
      */
     private onSetReady(client: Client, message: SetReadyMessage): void {
       try {
-        const outcome = this.lobby.handleSetReady(client.sessionId, message);
+        const outcome = this.lobby.handleSetReady(client.sessionId, message, this.now());
         if (outcome.kind === "unseated") return; // defensive: a connected client always has a seat
         client.send(SERVER_MESSAGE.COMMAND_RESULT, outcome.result);
+        if (outcome.kind === "limited") return; // AM-5: nothing consumed, no timers, no Q-6/Q-6a
         if (outcome.kind === "limit") {
           this.onCommandLimit(client);
           return;
@@ -247,6 +286,108 @@ export function createRondaRoom(deps: RoomDeps) {
         if (outcome.changed) this.syncState(); // a toggle: no roster change, no timer change
         // Decision 9: anything but an explicit `false` from the drain port counts as draining (fail closed).
         if (this.lobby.canStart(deps.drain.isDraining() !== false)) this.startMatch();
+      } catch {
+        this.failClosed();
+      }
+    }
+
+    /** Common fault path (PQ-1): the cached INTERNAL_ERROR goes to the sender, then the match aborts. */
+    private onGameplayFault(client: Client, result: object): void {
+      client.send(SERVER_MESSAGE.COMMAND_RESULT, result);
+      this.abortMatch(null);
+    }
+
+    /** `play_card`, one synchronous block (decisions C, D; AM-1, AM-3). */
+    private onPlayCard(client: Client, message: PlayCardMessage): void {
+      try {
+        const out = this.gameplay.play(client.sessionId, message, this.now());
+        if (out.kind === "unseated") return;
+        if (out.kind === "played") {
+          client.send(SERVER_MESSAGE.COMMAND_RESULT, out.result);
+          const { fromSeq, toSeq, events } = out.batch;
+          for (const s of this.lobby.seats) {
+            const c = this.clients.get(s.sessionId);
+            if (c === undefined) continue;
+            const batch: MatchEventsMessage = { fromSeq, toSeq, events: projectEvents(s.seat as Seat, events) };
+            c.send(SERVER_MESSAGE.MATCH_EVENTS, batch);
+          }
+          if (out.finished === null) {
+            for (const s of this.lobby.seats) {
+              this.clients.get(s.sessionId)?.send(SERVER_MESSAGE.TURN_OPTIONS, this.gameplay.turnOptionsFor(s.seat, toSeq));
+            }
+            this.applyTimers(out.timers);
+          } else {
+            this.enterFinished(out.finished);
+          }
+          return;
+        }
+        if (out.kind === "fault") {
+          this.onGameplayFault(client, out.result);
+          return;
+        }
+        client.send(SERVER_MESSAGE.COMMAND_RESULT, out.result);
+        if (out.kind === "limit") this.onCommandLimit(client);
+      } catch {
+        this.failClosed();
+      }
+    }
+
+    /** `announce`: the sealed result and the fresh `turn_options` go to the announcer only (decision C). */
+    private onAnnounce(client: Client, message: AnnounceMessage): void {
+      try {
+        const out = this.gameplay.announce(client.sessionId, message, this.now());
+        if (out.kind === "unseated") return;
+        if (out.kind === "announced") {
+          client.send(SERVER_MESSAGE.COMMAND_RESULT, out.result);
+          const seat = this.lobby.seatOf(client.sessionId);
+          if (seat !== undefined) {
+            client.send(SERVER_MESSAGE.TURN_OPTIONS, this.gameplay.turnOptionsFor(seat.seat, this.lobby.lastEventSeq));
+          }
+          this.applyTimers(out.timers);
+          return;
+        }
+        if (out.kind === "fault") {
+          this.onGameplayFault(client, out.result);
+          return;
+        }
+        client.send(SERVER_MESSAGE.COMMAND_RESULT, out.result);
+        if (out.kind === "limit") this.onCommandLimit(client);
+      } catch {
+        this.failClosed();
+      }
+    }
+
+    /** `resync`: a snapshot, or nothing at all (decision F). */
+    private onResync(client: Client, message: ResyncMessage): void {
+      try {
+        const out = this.gameplay.resync(client.sessionId, message, this.now());
+        if (out.kind === "snapshot") client.send(SERVER_MESSAGE.MATCH_SNAPSHOT, out.snapshot);
+      } catch {
+        this.failClosed();
+      }
+    }
+
+    /** The match ended normally (decision E): result to every seat, reservations released, linger starts. */
+    private enterFinished(finished: FinishedRecord): void {
+      this.sendToSeats(finished.seats, SERVER_MESSAGE.MATCH_FINISHED, finished.message);
+      for (const s of finished.seats) deps.registry.release(s.guestId, s.reservationId);
+      this.applyTimers(finished.timers);
+      this.syncState();
+    }
+
+    /** TEMPORARY, pending M2.7 (decision A, AM-2): inactivity abort. Stale expiry is a no-op. */
+    private onInactivityExpired(): void {
+      try {
+        this.abortMatch(null);
+      } catch {
+        this.failClosed();
+      }
+    }
+
+    private onLingerExpired(): void {
+      try {
+        if (this.lobby.expireLinger() === null) return;
+        this.closeRoom();
       } catch {
         this.failClosed();
       }
@@ -263,19 +404,21 @@ export function createRondaRoom(deps: RoomDeps) {
       for (const s of begun.seats) deps.registry.markInMatch(s.guestId, s.reservationId);
 
       const game = new RondaGame(RULESET_V1, deps.rngFactory());
-      const events = game.startMatch();
+      const events = game.startMatch(deps.matchStart?.() ?? {}); // matchStart: test-only seam (AM-8)
       this.game = game;
-      const { fromSeq, toSeq } = this.lobby.completeStart(events.length); // phase InProgress
+      this.gameplay.attachGame(game);
+      const started = this.lobby.completeStart(events.length); // phase InProgress
+      const { fromSeq, toSeq } = started;
+      this.applyTimers(started.timers); // AM-1: the inactivity timer starts when the match is InProgress
       this.syncState();
 
-      const seats: SnapshotSeat[] = begun.seats.map((s) => ({ displayName: s.displayName, connected: s.connected }));
       for (const s of begun.seats) {
         const client = this.clients.get(s.sessionId);
         if (client === undefined) continue;
         const seat = s.seat as Seat;
         client.send(
           SERVER_MESSAGE.MATCH_SNAPSHOT,
-          buildSnapshot(seat, game, { eventSeq: toSeq, yourLastSeq: s.commandLog.lastSeq, phase: "InProgress", seats, yourSealedAnnouncements: [] }),
+          this.gameplay.snapshotFor(seat),
         );
         const batch: MatchEventsMessage = { fromSeq, toSeq, events: projectEvents(seat, events) };
         client.send(SERVER_MESSAGE.MATCH_EVENTS, batch);
@@ -316,6 +459,13 @@ export function createRondaRoom(deps: RoomDeps) {
         const phase = this.lobby.phase;
         if (phase === "Waiting") this.removeBeforeStart(client.sessionId);
         else if (phase === "InProgress") this.abortMatch(client.sessionId);
+        else if (phase === "Finished") {
+          const left = this.lobby.leaveFinished(client.sessionId);
+          if (left === null) return;
+          const presence: PresenceMessage = { seat: left.removed.seat, status: "left" };
+          this.sendToSeats(left.remaining, SERVER_MESSAGE.PRESENCE, presence);
+          if (left.remaining.length === 0) this.closeRoom();
+        }
       } catch {
         this.failClosed();
       }

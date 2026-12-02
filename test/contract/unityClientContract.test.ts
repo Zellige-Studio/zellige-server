@@ -1,5 +1,6 @@
 /**
- * Contract-drift test (M2.3 Implementation Plan rev 4, §5.2 "Contract drift", decision 5 "Stage 6").
+ * Contract-drift test (M2.3 Implementation Plan rev 4, §5.2 "Contract drift", decision 5 "Stage 6";
+ * extended for contractVersion 1.1.0 by the M2.4 Implementation Plan rev 1, §2.10, decision H, AM-9).
  *
  * `docs/contracts/Unity_Client_Contract.json` is the machine-readable Unity Client Contract. This
  * suite fails whenever the code and the contract disagree: constants are compared with the
@@ -25,15 +26,21 @@ import type {
   PresenceMessage,
   RosterSeat,
   RosterSnapshot,
+  TurnOptions,
   WelcomeMessage,
 } from "../../src/protocol/dto.js";
 import { Suit } from "../../src/game/card.js";
 import { CLIENT_MESSAGE, SERVER_MESSAGE } from "../../src/protocol/messages.js";
-import { validateSetReady } from "../../src/protocol/validation.js";
+import { validateAnnounce, validatePlayCard, validateResync, validateSetReady } from "../../src/protocol/validation.js";
 import { PROTOCOL_VERSION, RULESET_VERSION } from "../../src/protocol/version.js";
 import {
+  COMMAND_BURST,
+  COMMANDS_PER_SECOND,
+  FINISHED_LINGER_MS,
+  INACTIVITY_ABORT_MS,
   MAX_COMMANDS_PER_SEAT,
   PUBLIC_WAITING_TTL_MS,
+  RESYNC_MIN_INTERVAL_MS,
   READY_TIMEOUT_MS,
   ROOM_NAME,
   SEAT_COUNT,
@@ -65,6 +72,7 @@ const DTO_KEYS: Record<string, readonly string[]> = {
   } satisfies Record<keyof MatchSnapshot, true>),
   match_events: Object.keys({ fromSeq: true, toSeq: true, events: true } satisfies Record<keyof MatchEventsMessage, true>),
   match_finished: Object.keys({ reason: true, winnerSeat: true, scores: true, finalEventSeq: true } satisfies Record<keyof MatchFinishedMessage, true>),
+  turn_options: Object.keys({ eventSeq: true, legalCardIds: true, announceableRanks: true, capturePreviews: true } satisfies Record<keyof TurnOptions, true>),
   matchmaking_timeout: [],
   ready_timeout: [],
 };
@@ -86,6 +94,13 @@ describe("contract drift: docs/contracts/Unity_Client_Contract.json vs the code"
       assert.strictEqual(contract.protocolVersion, PROTOCOL_VERSION);
       assert.strictEqual(contract.rulesetVersion, RULESET_VERSION);
       assert.strictEqual(contract.matchmaking.joinOptions.protocolVersion.value, PROTOCOL_VERSION);
+    });
+
+    it("H-2: contractVersion is 1.1.0 and PROTOCOL_VERSION stays 1 (decision H)", () => {
+      assert.strictEqual(contract.contractVersion, "1.1.0");
+      assert.strictEqual(contract.milestone, "M2.4");
+      assert.strictEqual(PROTOCOL_VERSION, 1);
+      assert.strictEqual(contract.protocolVersion, 1);
     });
 
     it("the Markdown contract cites the JSON contractVersion", () => {
@@ -184,6 +199,32 @@ describe("contract drift: docs/contracts/Unity_Client_Contract.json vs the code"
       assert.strictEqual(contract.room.maxCommandsPerSeat, MAX_COMMANDS_PER_SEAT);
     });
 
+    it("A-6 / E-6 / G / AM-6: the M2.4 constants and the temporary inactivity abort match roomConfig.ts", () => {
+      const r = contract.room;
+      assert.strictEqual(r.inactivityAbort.seconds * 1000, INACTIVITY_ABORT_MS);
+      assert.strictEqual(INACTIVITY_ABORT_MS, 600_000);
+      assert.strictEqual(r.inactivityAbort.temporary, true, "decision A: the inactivity abort is marked temporary");
+      assert.strictEqual(r.inactivityAbort.pendingMilestone, "M2.7");
+      assert.strictEqual(r.finishedLingerSeconds * 1000, FINISHED_LINGER_MS);
+      assert.strictEqual(FINISHED_LINGER_MS, 30_000);
+      assert.strictEqual(r.commandRate.perSecond, COMMANDS_PER_SECOND);
+      assert.strictEqual(r.commandRate.burst, COMMAND_BURST);
+      assert.strictEqual(r.resyncIntervalSeconds * 1000, RESYNC_MIN_INTERVAL_MS);
+      assert.strictEqual(r.commandRate.resultCode, "RATE_LIMITED");
+    });
+
+    it("visible phases include Finished and the documented message orders use real message names", () => {
+      assert.deepStrictEqual(contract.room.visiblePhases, ["Waiting", "InProgress", "Finished"]);
+      const known = new Set<string>([...Object.values(SERVER_MESSAGE), READY_TIMEOUT]);
+      for (const [moment, order] of Object.entries(contract.room.messageOrder as Record<string, string[]>)) {
+        for (const name of order) assert.ok(known.has(name), `${moment}: ${name}`);
+      }
+      assert.deepStrictEqual(contract.room.messageOrder.play, [SERVER_MESSAGE.COMMAND_RESULT, SERVER_MESSAGE.MATCH_EVENTS, SERVER_MESSAGE.TURN_OPTIONS]);
+      assert.deepStrictEqual(contract.room.messageOrder.announce, [SERVER_MESSAGE.COMMAND_RESULT, SERVER_MESSAGE.TURN_OPTIONS]);
+      assert.deepStrictEqual(contract.room.messageOrder.matchEnd, [SERVER_MESSAGE.COMMAND_RESULT, SERVER_MESSAGE.MATCH_EVENTS, SERVER_MESSAGE.MATCH_FINISHED]);
+      assert.ok(!contract.room.messageOrder.start.includes(SERVER_MESSAGE.TURN_OPTIONS), "PQ-3: no turn_options with the start batch");
+    });
+
     it("the public Schema fields and types match RondaRoomState and SeatState", () => {
       const room = schemaFields(RondaRoomState);
       const documentedRoom = contract.room.schema.RondaRoomState as Record<string, string>;
@@ -199,21 +240,37 @@ describe("contract drift: docs/contracts/Unity_Client_Contract.json vs the code"
       assert.deepStrictEqual(schemaFields(SeatState), contract.room.schema.SeatState);
     });
 
-    it("client message types and set_ready keys match the protocol", () => {
+    it("client message types and keys match the protocol; every client message is live in M2.4", () => {
       const types = contract.clientMessages.map((m: { type: string }) => m.type);
       assert.deepStrictEqual(sorted(types), sorted(Object.values(CLIENT_MESSAGE)));
-      const live = contract.clientMessages.filter((m: { live: boolean }) => m.live);
-      assert.deepStrictEqual(live.map((m: { type: string }) => m.type), [CLIENT_MESSAGE.SET_READY]);
-      const keys = live[0].keys as string[];
-      const sample = Object.fromEntries(keys.map((k) => [k, k === "ready" ? true : 1]));
-      assert.strictEqual(validateSetReady(sample).issues, undefined, "the documented set_ready keys are accepted");
-      assert.ok(validateSetReady({ ...sample, extra: 1 }).issues !== undefined, "no undocumented key is accepted");
+      for (const m of contract.clientMessages) assert.strictEqual(m.live, true, m.type);
+      const validators: Record<string, (input: unknown) => { issues?: unknown }> = {
+        [CLIENT_MESSAGE.SET_READY]: validateSetReady,
+        [CLIENT_MESSAGE.PLAY_CARD]: validatePlayCard,
+        [CLIENT_MESSAGE.ANNOUNCE]: validateAnnounce,
+        [CLIENT_MESSAGE.RESYNC]: validateResync,
+      };
+      const valueFor = (key: string): unknown => (key === "ready" ? true : key === "lastEventSeq" ? 0 : key === "cardId" ? 3 : key === "rank" ? 7 : 1);
+      for (const m of contract.clientMessages as { type: string; keys: string[] }[]) {
+        const sample = Object.fromEntries(m.keys.map((k) => [k, valueFor(k)]));
+        const validate = validators[m.type];
+        assert.strictEqual(validate(sample).issues, undefined, `the documented ${m.type} keys are accepted`);
+        assert.ok(validate({ ...sample, extra: 1 }).issues !== undefined, `no undocumented ${m.type} key is accepted`);
+        for (const k of m.keys) {
+          const { [k]: _omitted, ...rest } = sample;
+          assert.ok(validate(rest).issues !== undefined, `${m.type}: missing ${k} is refused`);
+        }
+      }
     });
 
-    it("server message types match SERVER_MESSAGE plus ready_timeout", () => {
+    it("server message types match SERVER_MESSAGE plus ready_timeout; only server_notice is still future", () => {
       const types = contract.serverMessages.map((m: { type: string }) => m.type);
       assert.deepStrictEqual(sorted(types), sorted([...Object.values(SERVER_MESSAGE), READY_TIMEOUT]));
-      assert.ok(types.includes("turn_options") && !contract.serverMessages.find((m: { type: string }) => m.type === "turn_options").live, "turn_options is not live (Q-3)");
+      const notLive = contract.serverMessages.filter((m: { live: boolean }) => !m.live).map((m: { type: string }) => m.type);
+      assert.deepStrictEqual(notLive, [SERVER_MESSAGE.SERVER_NOTICE], "turn_options is live in M2.4; server_notice is M2.8");
+      const finished = contract.serverMessages.find((m: { type: string }) => m.type === "match_finished");
+      assert.deepStrictEqual(finished.reasonsLive, ["normal", "abandoned"]);
+      assert.strictEqual(finished.provisional, true, "the abandoned outcomes stay provisional (decision I)");
     });
 
     it("live server-message payload keys (plus documented future keys) match the M2.1 DTOs exactly", () => {
@@ -240,10 +297,13 @@ describe("contract drift: docs/contracts/Unity_Client_Contract.json vs the code"
 
     it("command-result codes match codes.ts", () => {
       const c = contract.commandResultCodes;
-      const documented = [...c.cached, ...c.uncached, ...c.futureM2_4, ...c.definedButNotSentInM2_3];
+      const documented = [...c.cached, ...c.uncached, ...c.definedButNotSent];
       assert.deepStrictEqual(sorted(documented), sorted([...CACHED_COMMAND_CODES, ...UNCACHED_COMMAND_CODES]));
       for (const code of c.cached) assert.ok((CACHED_COMMAND_CODES as readonly string[]).includes(code), code);
       for (const code of c.uncached) assert.ok((UNCACHED_COMMAND_CODES as readonly string[]).includes(code), code);
+      assert.deepStrictEqual(c.definedButNotSent, ["NOT_WAITING"], "only NOT_WAITING is never sent in M2.4");
+      assert.ok(c.uncached.includes("RATE_LIMITED"), "RATE_LIMITED is emitted and uncached (decision G)");
+      assert.ok(!("futureM2_4" in c) && !("definedButNotSentInM2_3" in c), "the M2.3 placeholder lists are gone");
     });
 
     it("projected event types match the M2.1 DTO union", () => {

@@ -1,10 +1,12 @@
 # Zellige — Unity Client Contract (online 1v1)
 
-**contractVersion 1.0.0** · Milestone **M2.3** · Machine-readable twin: [`Unity_Client_Contract.json`](Unity_Client_Contract.json) (checked against the server code by `test/contract/unityClientContract.test.ts`).
+**contractVersion 1.1.0** · Milestone **M2.4** · `PROTOCOL_VERSION` stays **1** · Machine-readable twin: [`Unity_Client_Contract.json`](Unity_Client_Contract.json) (checked against the server code by `test/contract/unityClientContract.test.ts`).
 
-**Sources (authoritative):** `docs/architecture/M2-A_Multiplayer_Architecture.md` (frozen r7), `docs/decisions/M2.2_Decision_Contract.md` (frozen r5), `docs/decisions/M2.3_Decision_Record.md` (r7), `docs/planning/M2.3_Implementation_Plan.md` (r4).
+**Sources (authoritative):** `docs/architecture/M2-A_Multiplayer_Architecture.md` (frozen r7), `docs/decisions/M2.2_Decision_Contract.md` (frozen r5), `docs/decisions/M2.3_Decision_Record.md` (r7), `docs/decisions/M2.4_Decision_Record.md` (r2), `docs/planning/M2.3_Implementation_Plan.md` (r4), `docs/planning/M2.4_Implementation_Plan.md` (r1).
 
-**Status markers used below:** **live** = implemented by the M2.3 server; **future (M2.x)** = defined by the frozen design but not yet sent or accepted; **provisional** = live now but scheduled to change in the named milestone. A client must not send or rely on anything that is not live.
+**What changed in 1.1.0 (M2.4):** gameplay is live (`play_card`, `announce`, `resync`, `turn_options`, `match_finished` with `reason: "normal"`); the room has a new `Finished` phase with a 30 s linger; a per-seat command rate limiter (`RATE_LIMITED`) and a `resync` limit exist; a **temporary** 10-minute inactivity abort exists. `resync` is now accepted (in M2.3 it closed the connection with `4002`). No existing message changed shape.
+
+**Status markers used below:** **live** = implemented by the M2.4 server; **future (M2.x)** = defined by the frozen design but not yet sent or accepted; **provisional / temporary** = live now but scheduled to change or disappear in the named milestone. A client must not send or rely on anything that is not live.
 
 > The Unity client is **not** integrated yet. This document is what a future Unity integration milestone must implement. The Colyseus C# SDK version is **not decided** (§10).
 
@@ -27,8 +29,10 @@ The future reverse proxy must route, on the same host: `/api/v1/*`, `/matchmake/
 4. **Matchmaking**: set the SDK auth token to the join token, then `joinOrCreate("ronda_1v1", {protocolVersion: 1, displayName, visibility: "public"})`. The server joins the oldest waiting public room with a free seat, or creates one.
 5. **Lobby**: receive `welcome`; observe the room Schema (`seats`, `rosterVersion`, `phase`). Every join or leave resets everyone to Not Ready.
 6. **Ready**: send `set_ready {seq, ready, rosterVersion}` with the `rosterVersion` of the roster the lobby is displaying. When every seat is Ready, the server starts the match immediately (no countdown).
-7. **Match start**: each player receives `match_snapshot`, then `match_events` for events `1..N`.
-8. **In M2.3 the match cannot progress further** (gameplay commands arrive in M2.4). Any departure after the start aborts the match (§6, provisional).
+7. **Match start**: each player receives `match_snapshot` (which already carries your `legalCardIds`, `announceableRanks` and `capturePreviews`), then `match_events` for events `1..N`. No `turn_options` is sent with the start batch.
+8. **Play**: on your turn send `play_card {seq, cardId}`; while the announce window is open (either player, turn not required) send `announce {seq, rank}`. Every command gets a `command_result`; an applied play also produces `match_events` and `turn_options` (§6.3). Send one command at a time and wait for its `command_result`.
+9. **Recover**: if events or a result are missing, send `resync {lastEventSeq}` and replace your state with the returned `match_snapshot` (§6.1).
+10. **End**: the engine ends the match; you receive the final `match_events`, then `match_finished {reason: "normal", winnerSeat, scores, finalEventSeq}`. The room stays open for **30 s** (`resync` still answers; commands get `MATCH_NOT_ACTIVE`), then closes every client with `4000`. Any departure, malformed message or command limit **during play** aborts the match instead (§7, provisional).
 
 ## 3. HTTP API (live since M2.2; base path `/api/v1`)
 
@@ -50,7 +54,7 @@ All requests: `Content-Type: application/json`, body ≤ 16 KB, **exact keys onl
 | Item | Value |
 |---|---|
 | Room name | `ronda_1v1` |
-| Exposed methods | `joinOrCreate` (and `reconnect`, which always fails in M2.3 — §7) |
+| Exposed methods | `joinOrCreate` (and `reconnect`, which always fails until M2.5 — §7) |
 | `room.request()` | not used: no request handlers exist; an unknown request type gets an error reply without a close |
 | Not exposed in M2.3 | `create`, `joinById`, `join` → `520 MATCHMAKE_NO_HANDLER` (private rooms are M2.6) |
 | Authentication | The join token as the SDK auth token (sent as `Authorization: Bearer` on the matchmaking request) |
@@ -64,7 +68,7 @@ A rejected matchmaking call has consumed the join token: fetch a new one before 
 
 ```text
 RondaRoomState
-  phase          string   "Waiting" | "InProgress"   (no other value is observable in M2.3)
+  phase          string   "Waiting" | "InProgress" | "Finished"   (no other value is observable in M2.4)
   visibility     string   "public"
   seatCount      uint8    2
   rosterVersion  uint32   +1 on every join or departure before the start; frozen after it
@@ -86,11 +90,13 @@ The Schema never contains guest ids, tokens, cards, hands, scores or deadlines.
 | Type | Payload | Status |
 |---|---|---|
 | `set_ready` | `{seq: int ≥ 1, ready: boolean, rosterVersion: int ≥ 1}` | **live** |
-| `play_card` | `{seq, cardId: 0..39}` | future (M2.4) — do not send |
-| `announce` | `{seq, rank}` | future (M2.4) — do not send |
-| `resync` | `{lastEventSeq}` | future (M2.4) — **do not send in M2.3**: an unknown message type closes the connection with `4002` (after the start that aborts the match) |
+| `play_card` | `{seq: int ≥ 1, cardId: 0..39}` | **live** (M2.4) — only the seat on turn may play |
+| `announce` | `{seq: int ≥ 1, rank: 1..7 \| 10..12}` | **live** (M2.4) — either seat while the announce window is open; turn not required |
+| `resync` | `{lastEventSeq: int ≥ 0}` | **live** (M2.4) — not sequenced. In `Waiting`: ignored, no reply. In `InProgress` and `Finished`: a full `match_snapshot` to the sender only. `lastEventSeq` is advisory and never used. At most one answered `resync` per **2 s** per seat; extra ones are ignored silently |
 
-**Sequencing (`seq`):** per seat, starting at 1, increasing by 1 per new command. A retry of the same command reuses the same `seq` and receives the identical stored result. Keep at most one unacknowledged command. A seat may have at most **2000** accepted commands (`COMMAND_LIMIT`, §8).
+**Sequencing (`seq`):** per seat, starting at 1, increasing by 1 per new command (`set_ready`, `play_card`, `announce` share one counter). A retry of the same command reuses the same `seq` and receives the identical stored result. Keep at most one unacknowledged command. A seat may have at most **2000** accepted commands (`COMMAND_LIMIT`, §8).
+
+**Rate limit (M2.4):** each seat may send about **5 commands per second** (burst 5). A command over the limit gets `command_result {seq, ok:false, code:"RATE_LIMITED"}`: it is **not cached** and **does not consume the seq**, so the client may retry the same `seq` a moment later. A human-paced client that sends one command at a time stays far below the limit.
 
 ### 6.2 Server → client
 
@@ -98,16 +104,28 @@ The Schema never contains guest ids, tokens, cards, hands, scores or deadlines.
 |---|---|---|---|
 | `welcome` | `{protocolVersion, rulesetVersion, roomId, yourSeat, seatCount, visibility, phase, yourLastSeq}` | first message after joining | live |
 | `presence` | `{seat, status: "connected" \| "left"}` | another player joined or left | live (`"reconnecting"` and `graceRemainingMs` are M2.5) |
-| `command_result` | `{seq, ok, code?, expectedSeq?, roster?}` | answer to every command; `roster = {rosterVersion, seats: [{seat, displayName, connected, ready}]}` only with `ROSTER_CHANGED` | live |
-| `match_snapshot` | `{eventSeq, yourLastSeq, phase, yourSeat, dealer, currentPlayer, deckRound, dealNumber, scores, pileCounts, stockCount, table, yourHand, handCounts, announceWindowOpen, yourSealedAnnouncements, seats, legalCardIds, announceableRanks, capturePreviews}` | at match start (per player; only your own hand) | live |
-| `match_events` | `{fromSeq, toSeq, events: ProjectedEvent[]}` | right after the start snapshot, events `1..N` | live |
-| `match_finished` | `{reason, winnerSeat, scores, finalEventSeq}` | match ended | **live, provisional**: in M2.3 only `reason: "abandoned"`, `winnerSeat: -1` (replaced in M2.5) |
+| `command_result` | `{seq, ok, code?, expectedSeq?, sealed?, roster?}` | answer to every command, to the **sender only**; `sealed = {rank, kind: "ronda" \| "tringla"}` only on a successful `announce`; `roster = {rosterVersion, seats: [{seat, displayName, connected, ready}]}` only with `ROSTER_CHANGED` | live |
+| `match_snapshot` | `{eventSeq, yourLastSeq, phase, yourSeat, dealer, currentPlayer, deckRound, dealNumber, scores, pileCounts, stockCount, table, yourHand, handCounts, announceWindowOpen, yourSealedAnnouncements, seats, legalCardIds, announceableRanks, capturePreviews, result?}` | at match start and in answer to `resync` (per player; only your own hand and your own sealed announcements); `result` (the `match_finished` payload) is present once the match has ended | live |
+| `match_events` | `{fromSeq, toSeq, events: ProjectedEvent[]}` | at the start (events `1..N`) and after every applied play, to each seat, projected for that seat | live |
+| `turn_options` | `{eventSeq, legalCardIds, announceableRanks, capturePreviews}` | after every applied play, to **both** seats (the seat not on turn gets empty `legalCardIds`; `announceableRanks` may be non-empty while the window is open); after a successful `announce`, to the **announcer only** (same `eventSeq`); **not** after the batch that contains `matchEnded`; **not** with the match-start batch (the snapshot carries the same fields) | live (M2.4) |
+| `match_finished` | `{reason, winnerSeat, scores, finalEventSeq}` | match ended | live. `reason: "normal"` with the engine's winner and scores (final). `reason: "abandoned"`, `winnerSeat: -1` is **provisional** (any departure, malformed message or command limit during play, an engine fault, and the **temporary** inactivity abort; replaced in M2.5/M2.7) |
 | `matchmaking_timeout` | `{}` | public waiting room expired (120 s under capacity) | live |
 | `ready_timeout` | `{}` | you were removed because you were not Ready 60 s after the room filled | live |
-| `turn_options` | — | — | future (M2.4); **not sent in M2.3** |
 | `server_notice` | — | — | future (M2.8) |
 
-**Snapshot and events rule:** the snapshot is the source of truth for the state at its `eventSeq`. Events whose sequence number is ≤ the snapshot's `eventSeq` must not be re-applied to state; at match start they may drive the deal animation only.
+**Snapshot and events rule:** the snapshot is the source of truth for the state at its `eventSeq`. Events whose sequence number is ≤ the snapshot's `eventSeq` must not be re-applied to state; at match start they may drive the deal animation only. After a `resync` snapshot, continue from `eventSeq + 1` and from `yourLastSeq + 1` for commands; discard any pending command with a larger `seq`.
+
+### 6.3 Message order (per recipient)
+
+| Moment | Order |
+|---|---|
+| Match start | `match_snapshot`, `match_events` (no `turn_options`) |
+| An applied `play_card` | `command_result` (sender only) → `match_events` (each seat) → `turn_options` (each seat) |
+| A successful `announce` | `command_result` with `sealed` (announcer only) → `turn_options` (announcer only); the other player receives nothing |
+| A play that ends the match | `command_result` → final `match_events` → `match_finished` (each seat); **no** `turn_options` |
+| A rejected, replayed or rate-limited command | `command_result` only (a replay resends the stored result unchanged and re-sends no events) |
+
+Sealed announcements stay private to the announcer until the public `announcementsResolved` event; the server never tells the opponent about them earlier.
 
 **Projected event types:** `deckStarted`, `dealStarted` (your hand plus everyone's counts), `turnStarted`, `cardPlayed`, `announcementsResolved`, `scoreAwarded`, `deckTallied`, `matchEnded` (field lists in `src/protocol/dto.ts`).
 
@@ -115,16 +133,22 @@ The Schema never contains guest ids, tokens, cards, hands, scores or deadlines.
 
 ## 7. Lifecycle rules the client must handle (live)
 
+*(Rows marked **provisional** or **temporary** change in the named milestone.)*
+
 | Situation | Server behaviour | Client action |
 |---|---|---|
 | Waiting room under capacity for 120 s | `matchmaking_timeout {}`, then close `4000` | Show "No opponent found"; return to the lobby |
 | Room full, a player not Ready after 60 s | That player: `ready_timeout {}`, then close `4000`. Others: `presence {left}`, reset to Not Ready, `rosterVersion` +1 | Removed player: return to the lobby. Remaining: show the new roster; press Ready again |
 | A player leaves or drops **before** the start | Seat freed (no reconnection hold); others get `presence {left}`, reset to Not Ready, `rosterVersion` +1 | Remaining player keeps waiting |
-| A player leaves or drops **after** the start (**provisional, M2.3 only**) | Remaining player gets `match_finished {abandoned, -1, …}`; everyone closed with `4000`; room closed | Show "Match ended"; record no win/loss |
+| The match ends normally | Final `match_events`, then `match_finished {normal, winnerSeat, scores, finalEventSeq}` to both; phase `Finished`; the server **releases both players' reservations** (they can queue again) and keeps the room for **30 s** | Show the result. `resync` still answers (the snapshot carries `result`); `play_card`/`announce` get `MATCH_NOT_ACTIVE` |
+| The 30 s linger ends | Every remaining client is closed with `4000`; room disposed | Return to the lobby |
+| A player leaves or drops **during the linger** | The other player gets `presence {seat, "left"}`; no abort, no second `match_finished`; the result is unchanged; if both have left the room closes at once | Keep showing the result |
+| A player leaves or drops, sends a malformed message or an unknown type, or reaches the command limit **during play** (**provisional, replaced in M2.5**) | The other player gets `match_finished {abandoned, -1, …}`; everyone closed with `4000`; room closed. (A command-limit offender also gets `COMMAND_LIMIT` first; both seats get `match_finished`.) | Show "Match ended"; record no win/loss |
+| No gameplay command is applied for **10 minutes** (**temporary, pending M2.7**) | Both players get `match_finished {abandoned, -1, …}`, then close `4000`. Only a `play_card` or `announce` that the engine applied restarts the 10 minutes; rejected commands, `set_ready`, `resync`, replays and idle connections do not | Show "Match ended" |
+| The engine fails unexpectedly while applying a command | The sender gets the cached `INTERNAL_ERROR`; then the same abort as above | Show "Match ended" |
 | Command limit reached before the start | Offender: `command_result {COMMAND_LIMIT}`, then close `4000`; others as for a leave before the start | Client bug; return to the lobby |
-| Command limit reached after the start | Offender: `command_result {COMMAND_LIMIT}`; everyone: `match_finished {abandoned, -1, …}`, then close `4000` | Client bug; show "Match ended" |
 | Match start fails internally | Every player is closed with `4000` without `match_finished` | Show "Match ended"; return to the lobby |
-| Reconnect (`reconnect`) | **Not supported in M2.3**: always fails with `522`, `524`, or `7112` when no reconnection token is sent | Treat any disconnect as the end of that room; reconnection arrives in M2.5 |
+| Reconnect (`reconnect`) | **Not supported in M2.4**: always fails with `522`, `524`, or `7112` when no reconnection token is sent | Treat any disconnect as the end of that room; reconnection arrives in M2.5 |
 
 ## 8. Errors
 
@@ -152,11 +176,16 @@ The Schema never contains guest ids, tokens, cards, hands, scores or deadlines.
 | 525 | `AUTH_FAILED` | authentication refused | Get a new join token |
 | 526 | `APPLICATION_ERROR` | room-level failure | Retry once |
 
-`command_result.code` values: cached `MATCH_ALREADY_STARTED`, `ROSTER_CHANGED` (carries `roster`), `INTERNAL_ERROR`; uncached `SEQ_GAP` (carries `expectedSeq`), `SEQ_CONFLICT`, `COMMAND_LIMIT`. After `ROSTER_CHANGED`, show the new roster and wait for the player to press Ready again — **never re-send Ready automatically**.
+`command_result.code` values:
+- **Cached** (an accepted `seq` with a rule or state rejection; a retry returns the identical result): `NOT_YOUR_TURN`, `CARD_NOT_IN_HAND`, `ILLEGAL_CARD` (defined; unreachable under ruleset 1), `ANNOUNCE_NOT_ALLOWED`, `MATCH_NOT_ACTIVE` (`play_card`/`announce` outside `InProgress`), `MATCH_ALREADY_STARTED` (`set_ready` after the start), `ROSTER_CHANGED` (carries `roster`), `INTERNAL_ERROR`.
+- **Uncached** (the `seq` is not consumed): `SEQ_GAP` (carries `expectedSeq`), `SEQ_CONFLICT`, `RATE_LIMITED`, `COMMAND_LIMIT`.
+- Defined but never sent: `NOT_WAITING`.
+
+Client actions: `NOT_YOUR_TURN`, `CARD_NOT_IN_HAND`, `ANNOUNCE_NOT_ALLOWED` — refresh from the latest `turn_options` (a client that follows them never sees these). `SEQ_GAP`, `SEQ_CONFLICT`, `COMMAND_LIMIT` — client bug: `resync`, then continue from `yourLastSeq + 1`. `RATE_LIMITED` — wait briefly and retry the same `seq`. After `ROSTER_CHANGED`, show the new roster and wait for the player to press Ready again — **never re-send Ready automatically**.
 
 **HTTP status of Colyseus's own codes (520–526) is provisional** (decision R5-4: `standardHttpStatus` stays `false` until the C# SDK and the production proxy are verified). Reading the code from the body makes the client independent of that decision.
 
-**Close codes:** `4000` = server-initiated removal (waiting-TTL expiry, Ready-timeout removal, match abort, command limit, failed match start); `4001` = server shutdown; `4002` = invalid message, unknown message type, or the close that follows a WebSocket join error frame. **Any close code — including unlisted ones — means the room has ended for this client; none of them means "reconnect" in M2.3.**
+**Close codes:** `4000` = server-initiated removal (waiting-TTL expiry, Ready-timeout removal, match abort — departure, malformed message, command limit, engine fault, inactivity —, end of the `Finished` linger, failed match start); `4001` = server shutdown; `4002` = invalid message, unknown message type, or the close that follows a WebSocket join error frame. **Any close code — including unlisted ones — means the room has ended for this client; none of them means "reconnect" in M2.4.**
 
 ## 9. Unity-specific requirements
 
@@ -176,11 +205,13 @@ The Colyseus C# SDK version is **TBD** and will be verified at source in U-2 (de
 3. How does it send the auth token (Bearer header on matchmaking; `_authToken` in the WebSocket URL)?
 4. Which close codes trigger automatic reconnection? (Clients must not auto-reconnect on `4000`, `4001` or `4002`.)
 5. IL2CPP/ARM64 stripping requirements (`link.xml`), main-thread message dispatch.
+6. How are the M2.4 message payloads decoded in C#? In particular `capturePreviews` (a map from card id string to an array of card ids), optional keys that are absent (`sealed`, `result`, `code`), `-1` seat values, and the `events` array of differently shaped objects.
 
-## 11. Known protocol gaps in M2.3 (by design)
+## 11. Known protocol gaps in M2.4 (by design)
 
-- No gameplay commands, `turn_options` or `resync` (M2.4); a started match cannot progress.
-- No reconnection holds, grace or forfeits (M2.5); any post-start departure aborts the match (provisional).
+- No reconnection holds, grace or forfeits (M2.5); any departure, malformed message or command limit during play aborts the match (provisional).
+- No turn timer or automatic play (M2.7): the 10-minute inactivity abort is a **temporary** safety net only.
+- No message-rate flood guard at the transport level (`maxMessagesPerSecond`, M2.8); the per-seat command limiter covers sequenced commands only.
 - No private rooms (M2.6); `create` and `joinById` are not exposed.
 - No `server_notice` (M2.8).
 - Production endpoints are not configured (M2.9).

@@ -28,6 +28,17 @@ export interface Received {
 /** Every message a client room receives, captured from creation. */
 const inboxes = new WeakMap<object, Received[]>();
 
+/** Extra per-room message listeners, called after the inbox push (a specific `room.onMessage(type)` would bypass the inbox). */
+const listeners = new WeakMap<object, Set<(type: string | number, message: any) => void>>();
+
+/** Subscribes to every message the SDK room receives (after it is recorded in the inbox). Returns the unsubscribe function. */
+export function onAny(room: object, fn: (type: string | number, message: any) => void): () => void {
+  let set = listeners.get(room);
+  if (set === undefined) { set = new Set(); listeners.set(room, set); }
+  set.add(fn);
+  return () => { set.delete(fn); };
+}
+
 export const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export async function waitFor(what: string, predicate: () => boolean, timeoutMs = 4000): Promise<void> {
@@ -105,22 +116,22 @@ export function installConsoleGuard(secrets: Secrets): ConsoleGuard {
 // ---------------------------------------------------------------------------
 
 /**
- * - `before` / `after`: the process-global matchmaker room handlers are restored as found.
- *   `createAppConfig()` (through `bootTestServer`) re-registers `ronda_1v1`; other test files
- *   (e.g. `test/rooms/rondaRoom.test.ts`) register their own `ronda_1v1` at module load and
- *   expect it to still be in place when they boot later.
+ * - `after` (before the suite's `close()`): every remaining room is disconnected; the boot
+ *   helper's `close()` restores the process-global room handlers (M2.3 I-1 follow-up).
  * - `beforeEach`: fresh matchmaker. `afterEach`: the registry invariant (after every test).
  *
  * Call it before the suite's own `before(boot)` / `after(close)`.
  */
 export function installSuiteHooks(server: () => TestServer): void {
-  let saved: Record<string, unknown> = {};
-  before(() => { saved = { ...matchMaker.getAllHandlers() }; });
-  after(() => {
-    for (const name of Object.keys(matchMaker.getAllHandlers())) {
-      if (!(name in saved)) matchMaker.removeRoomType(name);
-    }
-    for (const handler of Object.values(saved)) matchMaker.addRoomType(handler as any);
+  // Runs before the suite's own `after(close)`: every room (e.g. a lingering `Finished` room) is
+  // disconnected and disposed while its handler is still registered. The boot helper's `close()`
+  // restores the process-global room handlers afterwards.
+  after(async () => {
+    const t = server();
+    if (t === undefined) return;
+    await t.colyseus.cleanup();
+    for (let i = 0; i < 200 && (await matchMaker.query({})).length > 0; i++) await delay(10);
+    await delay(50);
   });
   beforeEach(async () => {
     await server().colyseus.cleanup();
@@ -150,7 +161,10 @@ export function newSdk(t: TestServer): ColyseusSDK {
   anySdk.createRoom = (...args: unknown[]) => {
     const room = createRoom(...args);
     const inbox: Received[] = [];
-    room.onMessage("*", (type: string | number, message: unknown) => { inbox.push({ type, message }); });
+    room.onMessage("*", (type: string | number, message: unknown) => {
+      inbox.push({ type, message });
+      for (const fn of [...(listeners.get(room) ?? [])]) fn(type, message);
+    });
     inboxes.set(room, inbox);
     return room;
   };
@@ -368,4 +382,47 @@ export async function startedMatch(t: TestServer, secrets: Secrets, names: [stri
 export async function closedWith(p: Player, timeoutMs = 4000): Promise<number> {
   await waitFor("closed", () => p.leaveCodes.length >= 1, timeoutMs);
   return p.leaveCodes[0];
+}
+
+// ---------------------------------------------------------------------------
+// M2.4: gameplay messages and server-side truth (test-only reads)
+// ---------------------------------------------------------------------------
+
+export function sendPlay(p: Player, seq: number, cardId: number): void {
+  p.room.send("play_card", { seq, cardId });
+}
+
+export function sendAnnounce(p: Player, seq: number, rank: number): void {
+  p.room.send("announce", { seq, rank });
+}
+
+export function sendResync(p: Player, lastEventSeq = 0): void {
+  p.room.send("resync", { lastEventSeq });
+}
+
+/** The server room's engine (`null` before the start). Test-only. */
+export function serverGame(roomId: string): any {
+  return serverRoom(roomId)?.game ?? null;
+}
+
+/** Card ids of a seat's current hand on the server (test-only truth). */
+export function serverHand(roomId: string, seat: number): number[] {
+  const game = serverGame(roomId);
+  return game.getHand(seat).map((c: { suit: number; rank: number }) => c.suit * 10 + [1, 2, 3, 4, 5, 6, 7, 10, 11, 12].indexOf(c.rank));
+}
+
+/** The server seat's `CommandLog.lastSeq`. */
+export function lastSeqOf(p: Player): number {
+  const room = serverRoom(p.room.roomId);
+  return room.lobby.seatOf(p.room.sessionId).commandLog.lastSeq;
+}
+
+/** The seat index of a player (from its `welcome`). */
+export function seatOf(p: Player): number {
+  return messagesOf(p, "welcome")[0].yourSeat;
+}
+
+/** Number of messages of `type` received so far. */
+export function countOf(p: Player, type: string): number {
+  return p.inbox.filter((m) => m.type === type).length;
 }

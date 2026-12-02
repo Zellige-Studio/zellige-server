@@ -210,24 +210,24 @@ describe("integration/start: synchronous start, snapshot + events, lock, leak, d
     await finish(a, b);
   });
 
-  it("Q-1 before the start: sending resync (no handler) disconnects the sender with 4002 → the other gets presence{left}; Colyseus's log line names no room or session id", async () => {
-    guard.allowForThisTest(/has no onMessage\(\) handler/); // checked explicitly below
+  it("Q-1 before the start: an unregistered message type disconnects the sender with 4002 → the other gets presence{left}; no log line names the room or session id", async () => {
+    // M2.4 decision F made `resync` a registered message; an unregistered type keeps the M2.3 behaviour.
     const a = await join(t, secrets, { name: "Ana" });
     const b = await join(t, secrets, { name: "Bob" });
-    a.room.send("resync", { lastEventSeq: 0 });
+    a.room.send("no_such_message", { lastEventSeq: 0 });
     assert.strictEqual(await closedWith(a), 4002);
     await waitFor("presence left", () => messagesOf(b, "presence").some((m) => m.status === "left"));
     assert.deepStrictEqual(lobbyOf(b.room.roomId).seats.map((s) => s.seat), [1]);
-    const line = guard.lines().find((l) => l.includes("has no onMessage() handler")) ?? "";
     await leave(t, b);
-    assert.ok(!line.includes(a.room.roomId), "redaction (plan §5.2): the framework warning contains the room id");
-    assert.ok(!line.includes(a.room.sessionId), "redaction (plan §5.2): the framework warning contains the session id");
+    for (const line of guard.lines()) {
+      assert.ok(!line.includes(a.room.roomId), "redaction (plan §5.2): a log line contains the room id");
+      assert.ok(!line.includes(a.room.sessionId), "redaction (plan §5.2): a log line contains the session id");
+    }
   });
 
-  it("Q-1 after the start: sending resync disconnects with 4002, which aborts the match (match_finished to the other, close 4000)", async () => {
-    guard.allowForThisTest(/has no onMessage\(\) handler/); // redaction of that line is asserted in the previous test
+  it("Q-1 after the start: an unregistered message type disconnects with 4002, which aborts the match (match_finished to the other, close 4000)", async () => {
     const [a, b] = await startedMatch(t, secrets);
-    a.room.send("resync", { lastEventSeq: 0 });
+    a.room.send("no_such_message", { lastEventSeq: 0 });
     assert.strictEqual(await closedWith(a), 4002);
     assert.strictEqual(await closedWith(b), 4000);
     const finished = messagesOf(b, "match_finished");

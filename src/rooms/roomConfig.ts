@@ -21,6 +21,21 @@ export const READY_TIMEOUT_MS = 60_000;
 /** Hard cap on accepted command seqs per seat (Q-6; `CommandLog` `maxCommands`). */
 export const MAX_COMMANDS_PER_SEAT = 2000;
 
+/** Inactivity abort of an `InProgress` match: 600 s (decision A). TEMPORARY, pending M2.7. */
+export const INACTIVITY_ABORT_MS = 600_000;
+
+/** `Finished` room linger before the room closes: 30 s (decision E). */
+export const FINISHED_LINGER_MS = 30_000;
+
+/** Per-seat command bucket capacity (decision G, AM-5). */
+export const COMMAND_BURST = 5;
+
+/** Per-seat command bucket refill, tokens per second (decision G, AM-5). */
+export const COMMANDS_PER_SECOND = 5;
+
+/** Minimum interval between two answered `resync` messages of one seat (AM-6). */
+export const RESYNC_MIN_INTERVAL_MS = 2_000;
+
 /** WebSocket close code for every server-initiated removal (Q-5; Colyseus `CloseCode.CONSENTED`). */
 export const SERVER_REMOVAL_CLOSE_CODE = 4000;
 
@@ -28,9 +43,14 @@ export const SERVER_REMOVAL_CLOSE_CODE = 4000;
 export const DEFAULT_ROOM_TIMINGS: RoomTimings = Object.freeze({
   waitingTtlMs: PUBLIC_WAITING_TTL_MS,
   readyTimeoutMs: READY_TIMEOUT_MS,
+  inactivityAbortMs: INACTIVITY_ABORT_MS,
+  finishedLingerMs: FINISHED_LINGER_MS,
 });
 
 /** Production room limits (Q-6). */
 export const DEFAULT_ROOM_LIMITS: RoomLimits = Object.freeze({
   maxCommandsPerSeat: MAX_COMMANDS_PER_SEAT,
+  commandBurst: COMMAND_BURST,
+  commandsPerSecond: COMMANDS_PER_SECOND,
+  resyncIntervalMs: RESYNC_MIN_INTERVAL_MS,
 });

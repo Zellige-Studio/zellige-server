@@ -30,10 +30,11 @@ import type { CommandLog } from "../commands/commandLog.js";
 import type { CommandResult, RoomPhase, RosterSeat, RosterSnapshot, SetReadyMessage } from "../protocol/dto.js";
 import { commandFingerprint } from "../protocol/fingerprint.js";
 import { CLIENT_MESSAGE } from "../protocol/messages.js";
+import type { CommandLimiterLike, ResyncLimiterLike } from "./gameplayPorts.js";
 import { SEAT_COUNT } from "./roomConfig.js";
 
 /** The phases the lobby can be in. `Starting` exists only inside the synchronous start (C-1). */
-export type LobbyPhase = Extract<RoomPhase, "Waiting" | "Starting" | "InProgress" | "Aborted" | "Closed">;
+export type LobbyPhase = Extract<RoomPhase, "Waiting" | "Starting" | "InProgress" | "Finished" | "Aborted" | "Closed">;
 
 /** One occupied seat (M2-A §3.2). Server-only: `guestId`, `sessionId` and `reservationId` never reach the Schema. */
 export interface LobbySeat {
@@ -45,6 +46,10 @@ export interface LobbySeat {
   readonly connected: boolean;
   readonly ready: boolean;
   readonly commandLog: CommandLog;
+  /** Per-seat command bucket (M2.4 decision G, AM-5). */
+  readonly commandLimiter: CommandLimiterLike;
+  /** Per-seat `resync` limiter (M2.4 decision F, AM-6). */
+  readonly resyncLimiter: ResyncLimiterLike;
 }
 
 /** What the room passes to {@link Lobby.addSeat}. The lobby assigns the seat index. */
@@ -54,6 +59,8 @@ export interface NewSeat {
   readonly reservationId: string;
   readonly displayName: string;
   readonly commandLog: CommandLog;
+  readonly commandLimiter: CommandLimiterLike;
+  readonly resyncLimiter: ResyncLimiterLike;
 }
 
 /**
@@ -67,6 +74,10 @@ export type TimerAction = "start" | "stop" | "keep";
 export interface TimerPlan {
   readonly waitingTtl: TimerAction;
   readonly readyTimeout: TimerAction;
+  /** M2.4 decision A (TEMPORARY, pending M2.7): the in-match inactivity abort. Absent = keep. */
+  readonly inactivity?: TimerAction;
+  /** M2.4 decision E: the `Finished` room linger. Absent = keep. */
+  readonly linger?: TimerAction;
 }
 
 export type TimerName = keyof TimerPlan;
@@ -108,6 +119,7 @@ export interface ReadyTimeoutExpired {
  * The outcome of one `set_ready` (R-D1.11 order). `result` is always the exact object to send as
  * `command_result` to the sender (for an accepted seq, the frozen object `commit()` stored).
  * - `unseated`: no seat for this session → ignore (nothing sent, nothing consumed).
+ * - `limited`: the seat's command limiter refused (AM-5): `RATE_LIMITED`, not cached, seq not consumed.
  * - `replay` / `conflict` / `gap`: the sequence gate answered; nothing changed.
  * - `limit`: `COMMAND_LIMIT`; nothing consumed or cached; the room then runs Q-6 / Q-6a.
  * - `rejected`: accepted seq, cached rule rejection (`MATCH_ALREADY_STARTED` or `ROSTER_CHANGED`); nothing changed.
@@ -115,6 +127,7 @@ export interface ReadyTimeoutExpired {
  */
 export type SetReadyOutcome =
   | { readonly kind: "unseated" }
+  | { readonly kind: "limited"; readonly result: CommandResult }
   | { readonly kind: "replay" | "conflict" | "gap" | "limit" | "rejected"; readonly result: CommandResult }
   | { readonly kind: "accepted"; readonly result: CommandResult; readonly changed: boolean };
 
@@ -128,6 +141,26 @@ export interface StartCompleted {
   /** The room `eventSeq` range given to the start events: `fromSeq..toSeq` (inclusive). */
   readonly fromSeq: number;
   readonly toSeq: number;
+  /** Keep everything; the inactivity timer starts now (the match is `InProgress`; AM-1). */
+  readonly timers: TimerPlan;
+}
+
+export interface MatchFinished {
+  /** Every seat, retained for `resync` during the linger. */
+  readonly seats: readonly LobbySeat[];
+  readonly finalEventSeq: number;
+  readonly timers: TimerPlan;
+}
+
+export interface LingerExpired {
+  /** Every seat still present: release each and disconnect. */
+  readonly removed: readonly LobbySeat[];
+  readonly timers: TimerPlan;
+}
+
+export interface FinishedLeft {
+  readonly removed: LobbySeat;
+  readonly remaining: readonly LobbySeat[];
 }
 
 export interface MatchAborted {
@@ -160,10 +193,14 @@ interface MutableSeat {
   connected: boolean;
   ready: boolean;
   readonly commandLog: CommandLog;
+  readonly commandLimiter: CommandLimiterLike;
+  readonly resyncLimiter: ResyncLimiterLike;
 }
 
 const KEEP_ALL: TimerPlan = Object.freeze({ waitingTtl: "keep", readyTimeout: "keep" });
-const STOP_ALL: TimerPlan = Object.freeze({ waitingTtl: "stop", readyTimeout: "stop" });
+const STOP_ALL: TimerPlan = Object.freeze({ waitingTtl: "stop", readyTimeout: "stop", inactivity: "stop", linger: "stop" });
+const START_INACTIVITY: TimerPlan = Object.freeze({ waitingTtl: "keep", readyTimeout: "keep", inactivity: "start" });
+const FINISH_PLAN: TimerPlan = Object.freeze({ waitingTtl: "keep", readyTimeout: "keep", inactivity: "stop", linger: "start" });
 
 export class Lobby {
   readonly seatCount: number;
@@ -174,6 +211,8 @@ export class Lobby {
   private readonly occupied: MutableSeat[] = [];
   private waitingTtlRunning = false;
   private readyTimeoutRunning = false;
+  private inactivityRunningFlag = false;
+  private lingerRunningFlag = false;
   private opened = false;
 
   constructor(options: LobbyOptions = {}) {
@@ -212,8 +251,18 @@ export class Lobby {
   }
 
   /** Which timers the lobby currently requires to be running. */
-  timerState(): Readonly<Record<TimerName, boolean>> {
+  timerState(): Readonly<Record<"waitingTtl" | "readyTimeout", boolean>> {
     return { waitingTtl: this.waitingTtlRunning, readyTimeout: this.readyTimeoutRunning };
+  }
+
+  /** Whether the lobby currently requires the inactivity timer (InProgress only). */
+  get inactivityRunning(): boolean {
+    return this.inactivityRunningFlag;
+  }
+
+  /** Whether the lobby currently requires the linger timer (Finished only). */
+  get lingerRunning(): boolean {
+    return this.lingerRunningFlag;
   }
 
   seatOf(sessionId: string): LobbySeat | undefined {
@@ -288,6 +337,8 @@ export class Lobby {
       connected: true,
       ready: false,
       commandLog: input.commandLog,
+      commandLimiter: input.commandLimiter,
+      resyncLimiter: input.resyncLimiter,
     };
     const at = this.occupied.findIndex((s) => s.seat > index);
     if (at === -1) this.occupied.push(seat);
@@ -334,14 +385,18 @@ export class Lobby {
 
   /**
    * `set_ready` (R-D1.3, R-D1.11, TR13), fully synchronous, in this order: seat lookup → sequence
-   * gate (§8.1) → phase (`MATCH_ALREADY_STARTED`) → `rosterVersion` (`ROSTER_CHANGED` with the
+   * limiter (AM-5: `RATE_LIMITED`, uncached, seq not consumed) → sequence gate (§8.1) → phase (`MATCH_ALREADY_STARTED`) → `rosterVersion` (`ROSTER_CHANGED` with the
    * current roster, for any difference) → set the sender's own flag → `{seq, ok: true}`.
    * Rule rejections and the success are committed (cached under the seq). Never touches timers
    * or `rosterVersion`. The payload is already validated by `SetReadySchema`.
    */
-  handleSetReady(sessionId: string, message: SetReadyMessage): SetReadyOutcome {
+  handleSetReady(sessionId: string, message: SetReadyMessage, nowMs: number): SetReadyOutcome {
     const seat = this.occupied.find((s) => s.sessionId === sessionId);
     if (seat === undefined) return { kind: "unseated" };
+
+    if (!seat.commandLimiter.tryTake(nowMs)) {
+      return { kind: "limited", result: Object.freeze({ seq: message.seq, ok: false, code: "RATE_LIMITED" } as const) };
+    }
 
     const gate = seat.commandLog.gate(message.seq, commandFingerprint(CLIENT_MESSAGE.SET_READY, message));
     if (gate.kind !== "accept") return { kind: gate.kind, result: gate.result };
@@ -380,6 +435,8 @@ export class Lobby {
     this.currentPhase = "Starting";
     this.waitingTtlRunning = false;
     this.readyTimeoutRunning = false;
+    this.inactivityRunningFlag = false;
+    this.lingerRunningFlag = false;
     return { seats: this.seats, timers: STOP_ALL };
   }
 
@@ -390,7 +447,53 @@ export class Lobby {
     const fromSeq = this.eventSeq + 1;
     this.eventSeq += eventCount;
     this.currentPhase = "InProgress";
+    this.inactivityRunningFlag = true;
+    return { fromSeq, toSeq: this.eventSeq, timers: START_INACTIVITY };
+  }
+
+  /**
+   * Assigns the next `count` room `eventSeq` values (valid only in `InProgress`). `count` 0 returns
+   * `toSeq = fromSeq - 1`.
+   */
+  assignEvents(count: number): { fromSeq: number; toSeq: number } {
+    if (this.currentPhase !== "InProgress") throw new LobbyStateError("assignEvents: not InProgress");
+    if (!Number.isSafeInteger(count) || count < 0) throw new RangeError("count must be a non-negative integer.");
+    const fromSeq = this.eventSeq + 1;
+    this.eventSeq += count;
     return { fromSeq, toSeq: this.eventSeq };
+  }
+
+  /**
+   * The match ended normally (M2.4). Exactly once: `null` unless `InProgress`. Phase `Finished`;
+   * seats are retained (resync during the linger); inactivity stops, linger starts.
+   */
+  finishMatch(): MatchFinished | null {
+    if (this.currentPhase !== "InProgress") return null;
+    this.currentPhase = "Finished";
+    this.inactivityRunningFlag = false;
+    this.lingerRunningFlag = true;
+    return { seats: this.seats, finalEventSeq: this.eventSeq, timers: FINISH_PLAN };
+  }
+
+  /** The linger fired. `null` unless `Finished`. Phase `Closed`, every seat removed, all timers stopped. */
+  expireLinger(): LingerExpired | null {
+    if (this.currentPhase !== "Finished") return null;
+    this.stopAllFlags();
+    this.currentPhase = "Closed";
+    const removed = this.occupied.splice(0, this.occupied.length);
+    return { removed, timers: STOP_ALL };
+  }
+
+  /**
+   * A seat leaves during the linger. Only valid in `Finished`; `null` otherwise or when the session
+   * holds no seat (exactly once). No roster change, no `rosterVersion` change, no Ready reset, no abort.
+   */
+  leaveFinished(sessionId: string): FinishedLeft | null {
+    if (this.currentPhase !== "Finished") return null;
+    const at = this.occupied.findIndex((s) => s.sessionId === sessionId);
+    if (at === -1) return null;
+    const [removed] = this.occupied.splice(at, 1);
+    return { removed, remaining: this.seats };
   }
 
   /**
@@ -421,8 +524,7 @@ export class Lobby {
   abort(): MatchAborted | null {
     if (this.currentPhase !== "InProgress") return null;
     this.currentPhase = "Aborted";
-    this.waitingTtlRunning = false;
-    this.readyTimeoutRunning = false;
+    this.stopAllFlags();
     const removed = this.occupied.splice(0, this.occupied.length);
     return { removed, finalEventSeq: this.eventSeq, timers: STOP_ALL };
   }
@@ -435,8 +537,7 @@ export class Lobby {
    */
   expireWaitingTtl(): WaitingTtlExpired | null {
     if (this.currentPhase !== "Waiting" || !this.waitingTtlRunning) return null;
-    this.waitingTtlRunning = false;
-    this.readyTimeoutRunning = false;
+    this.stopAllFlags();
     this.currentPhase = "Closed";
     const removed = this.occupied.splice(0, this.occupied.length);
     return { removed, timers: STOP_ALL };
@@ -447,11 +548,17 @@ export class Lobby {
    * forgotten (the room's `onDispose` sweeps the registry with `releaseRoom`). Idempotent.
    */
   close(): { readonly removed: readonly LobbySeat[]; readonly timers: TimerPlan } {
-    this.waitingTtlRunning = false;
-    this.readyTimeoutRunning = false;
+    this.stopAllFlags();
     this.currentPhase = "Closed";
     const removed = this.occupied.splice(0, this.occupied.length);
     return { removed, timers: STOP_ALL };
+  }
+
+  private stopAllFlags(): void {
+    this.waitingTtlRunning = false;
+    this.readyTimeoutRunning = false;
+    this.inactivityRunningFlag = false;
+    this.lingerRunningFlag = false;
   }
 
   /** D1-a + R-D1.11, in the same synchronous step as the roster mutation. */
